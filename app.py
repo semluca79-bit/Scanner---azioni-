@@ -85,7 +85,7 @@ def analizza_titolo(ticker, storico_pre=None):
 
         info = az.info
         pe = info.get('trailingPE')
-                raw_div = info.get('dividendYield', 0) or 0
+        raw_div = info.get('dividendYield', 0) or 0
         div_y = raw_div / 100 if raw_div > 0.25 else raw_div
 
         ricavi_gr = info.get('revenueGrowth')
