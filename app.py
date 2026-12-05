@@ -2,13 +2,20 @@ import streamlit as st
 import yfinance as yf
 import pandas as pd
 import smtplib
+from urllib.parse import quote
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
+
+try:
+    from deep_translator import GoogleTranslator
+    TRADUTTORE_ATTIVO = True
+except ImportError:
+    TRADUTTORE_ATTIVO = False
 
 st.set_page_config(page_title="Scanner Azioni EU", page_icon="📈", layout="centered")
 
 st.title("📈 Scanner Azioni Europee")
-st.caption("Analisi Tecnica, Bilancio & Dividendi | Ottimizzato Mobile")
+st.caption("Analisi Tecnica, SMA 50/200, Bilancio & News in Italiano")
 
 INDICI = {
     "I Miei Settori (Banche, Assic., Energia, Pharma, Tech)": [
@@ -58,22 +65,44 @@ def calcola_tecnici(df):
     ema26 = df['Close'].ewm(span=26, adjust=False).mean()
     df['MACD'] = ema12 - ema26
     df['Signal'] = df['MACD'].ewm(span=9, adjust=False).mean()
+    
+    df['SMA 50'] = df['Close'].rolling(window=50).mean()
+    df['SMA 200'] = df['Close'].rolling(window=200).mean()
     return df
 
-@st.cache_data(ttl=3600)
+def traduci_in_italiano(testo):
+    if not TRADUTTORE_ATTIVO or not testo:
+        return testo
+    try:
+        return GoogleTranslator(source='auto', target='it').translate(testo)
+    except Exception:
+        return testo
+
+@st.cache_data(ttl=1800)
 def analizza_titolo(ticker):
     try:
         azione = yf.Ticker(ticker)
-        storico = azione.history(period="6mo")
-        if storico.empty or len(storico) < 26:
+        storico_2y = azione.history(period="2y")
+        if storico_2y.empty or len(storico_2y) < 26:
             return None
             
-        storico = calcola_tecnici(storico)
-        rsi = storico['RSI'].iloc[-1]
-        macd = storico['MACD'].iloc[-1]
-        segnale = storico['Signal'].iloc[-1]
-        prezzo = storico['Close'].iloc[-1]
+        storico_2y = calcola_tecnici(storico_2y)
+        rsi = storico_2y['RSI'].iloc[-1]
+        macd = storico_2y['MACD'].iloc[-1]
+        segnale = storico_2y['Signal'].iloc[-1]
+        prezzo = storico_2y['Close'].iloc[-1]
+        sma50_att = storico_2y['SMA 50'].iloc[-1]
+        sma200_att = storico_2y['SMA 200'].iloc[-1]
         
+        storico_1y = storico_2y.tail(252)[['Close', 'SMA 50', 'SMA 200']].rename(columns={'Close': 'Prezzo'})
+        storico_1m = storico_2y.tail(22)[['Close', 'SMA 50', 'SMA 200']].rename(columns={'Close': 'Prezzo'})
+        
+        storico_1d_raw = azione.history(period="1d", interval="15m")
+        if storico_1d_raw.empty:
+            storico_1d = storico_2y.tail(2)[['Close']].rename(columns={'Close': 'Prezzo'})
+        else:
+            storico_1d = storico_1d_raw[['Close']].rename(columns={'Close': 'Prezzo'})
+
         info = azione.info
         nome = info.get('shortName', ticker)
         pe = info.get('trailingPE', None)
@@ -107,11 +136,33 @@ def analizza_titolo(ticker):
                 else:
                     efficienza_costi = f"Peggiorata ({(margine_attuale-margine_prec)*100:.1f}% margine) ⚠️"
 
+        notizie_raw = azione.news or []
+        notizie_formattate = []
+        for n in notizie_raw[:4]:
+            contenuto = n.get('content', n)
+            titolo_orig = contenuto.get('title', '')
+            editore = contenuto.get('provider', {}).get('displayName', '') if isinstance(contenuto.get('provider'), dict) else contenuto.get('publisher', 'News')
+            link_orig = contenuto.get('canonicalUrl', {}).get('url', '') if isinstance(contenuto.get('canonicalUrl'), dict) else contenuto.get('link', '')
+            
+            if titolo_orig and link_orig:
+                titolo_it = traduci_in_italiano(titolo_orig)
+                link_it = f"https://google.com{quote(link_orig, safe='')}"
+                notizie_formattate.append({
+                    "titolo": titolo_it, 
+                    "editore": editore, 
+                    "link": link_it
+                })
+
         return {
             "ticker": ticker, "nome": nome, "prezzo": prezzo, "rsi": rsi,
+            "sma50": sma50_att, "sma200": sma200_att,
             "macd_bull": macd > segnale, "pe": pe, "div_yield": div_yield,
             "crescita_div": crescita_div, "crescita_ricavi": crescita_ricavi,
-            "efficienza_costi": efficienza_costi, "storico": storico['Close']
+            "efficienza_costi": efficienza_costi,
+            "storico_1d": storico_1d,
+            "storico_1m": storico_1m,
+            "storico_1y": storico_1y,
+            "notizie": notizie_formattate
         }
     except Exception:
         return None
@@ -131,14 +182,33 @@ def mostra_scheda_titolo(dati, espandi=False):
             st.metric("RSI (14 gg)", f"{rsi:.1f}")
             st.metric("P/E Ratio", f"{dati['pe']:.1f}" if dati['pe'] else "N/D")
             st.metric("Dividendo %", f"{dati['div_yield']*100:.2f}%" if dati['div_yield'] else "0%")
+            sma50_val = f"{dati['sma50']:.2f}€" if pd.notna(dati['sma50']) else "N/D"
+            st.metric("SMA 50 gg", sma50_val)
         with col2:
             st.metric("Trend MACD", "Rialzista 🟢" if dati['macd_bull'] else "Ribassista 🔴")
             ricavi_str = f"{dati['crescita_ricavi']*100:.1f}%" if dati['crescita_ricavi'] else "N/D"
             st.metric("Crescita Ricavi", ricavi_str)
             st.write(f"**Dividendo:** {dati['crescita_div']}")
+            sma200_val = f"{dati['sma200']:.2f}€" if pd.notna(dati['sma200']) else "N/D"
+            st.metric("SMA 200 gg", sma200_val)
         
         st.info(f"**Efficienza Costi:** {dati['efficienza_costi']}")
-        st.line_chart(dati['storico'], height=150)
+
+        st.markdown("#### 📈 Andamento Prezzo & Medie Mobili")
+        tab_1d, tab_1m, tab_1y = st.tabs(["Giornaliero (1G)", "Mensile (1M)", "Annuale (1A)"])
+        with tab_1d:
+            st.line_chart(dati['storico_1d'], height=200)
+        with tab_1m:
+            st.line_chart(dati['storico_1m'], height=200, color=["#29b5e8", "#ff9f36", "#ff2b2b"])
+        with tab_1y:
+            st.line_chart(dati['storico_1y'], height=200, color=["#29b5e8", "#ff9f36", "#ff2b2b"])
+
+        st.markdown("#### 📰 Ultime Notizie (Tradotte in Italiano)")
+        if dati['notizie']:
+            for news in dati['notizie']:
+                st.markdown(f"- [{news['titolo']}]({news['link']}) *({news['editore']})*")
+        else:
+            st.caption("Nessuna notizia recente disponibile per questo titolo.")
 
 def invia_email(destinatario, mittente, password_app, oggetto, corpo):
     msg = MIMEMultipart()
@@ -157,76 +227,3 @@ if cerca_singolo and ticker_manuale:
     with st.spinner(f"Analisi di {ticker_manuale} in corso..."):
         dati_singolo = analizza_titolo(ticker_manuale)
         if dati_singolo:
-            mostra_scheda_titolo(dati_singolo, espandi=True)
-        else:
-            st.error("Titolo non trovato. Ricorda il suffisso (.MI per Milano, .DE per Germania, .PA per Parigi).")
-
-st.divider()
-
-st.subheader("📊 Scansione Mercati e Filtri")
-scelta_indice = st.selectbox("Seleziona Lista o Indice:", list(INDICI.keys()))
-
-col_f1, col_f2 = st.columns(2)
-with col_f1:
-    filtro_rsi = st.selectbox(
-        "Filtro RSI:", 
-        ["Tutti i titoli", "Solo Estremi (<30 o >70)", "Solo Ipervenduto (<30)", "Occasioni (<35)", "Solo Ipercomprato (>70)"]
-    )
-with col_f2:
-    div_minimo = st.number_input("Dividendo Minimo (%):", min_value=0.0, max_value=20.0, value=0.0, step=0.5)
-
-with st.expander("✉️ Impostazioni Avviso Email (Opzionale)"):
-    st.caption("Inserisci una 'Password per le app' di Gmail per ricevere il report via email.")
-    email_utente = st.text_input("La tua Email (Gmail)")
-    password_app = st.text_input("Password per le App Gmail", type="password")
-    invia_mail_check = st.checkbox("Invia report via email al termine della scansione")
-
-if st.button("🔄 Avvia Scansione", type="primary", use_container_width=True):
-    tickers = INDICI[scelta_indice]
-    barra = st.progress(0)
-    segnali_trovati = []
-    titoli_mostrati = 0
-    
-    for i, t in enumerate(tickers):
-        dati = analizza_titolo(t)
-        barra.progress((i + 1) / len(tickers))
-        
-        if not dati:
-            continue
-            
-        rsi = dati['rsi']
-        div_perc = dati['div_yield'] * 100
-
-        if rsi > 70 or rsi < 30:
-            stato = "IPERCOMPRATO" if rsi > 70 else "IPERVENDUTO"
-            segnali_trovati.append(f"- {dati['nome']} ({t}): {stato} | RSI: {rsi:.1f} | Div: {div_perc:.2f}% | Prezzo: {dati['prezzo']:.2f}€")
-
-        if div_perc < div_minimo:
-            continue
-        if filtro_rsi == "Solo Estremi (<30 o >70)" and (30 <= rsi <= 70):
-            continue
-        if filtro_rsi == "Solo Ipervenduto (<30)" and rsi >= 30:
-            continue
-        if filtro_rsi == "Occasioni (<35)" and rsi >= 35:
-            continue
-        if filtro_rsi == "Solo Ipercomprato (>70)" and rsi <= 70:
-            continue
-            
-        titoli_mostrati += 1
-        mostra_scheda_titolo(dati, espandi=(rsi < 35 or rsi > 70))
-
-    if titoli_mostrati == 0:
-        st.warning("Nessun titolo corrisponde ai filtri selezionati oggi. Prova ad abbassare il dividendo minimo o a cambiare il filtro RSI.")
-    else:
-        st.success(f"Scansione completata! Trovati {titoli_mostrati} titoli.")
-
-    if invia_mail_check and email_utente and password_app:
-        if segnali_trovati:
-            testo_mail = f"Report Scanner Azioni - {scelta_indice}\n\nTitoli in area estrema:\n" + "\n".join(segnali_trovati)
-            try:
-                invia_email(email_utente, email_utente, password_app, f"Alert Borsa: {len(segnali_trovati)} segnali su {scelta_indice}", testo_mail)
-                st.toast("✅ Email inviata con successo!")
-            except Exception as e:
-                st.error(f"Errore nell'invio email: {e}")
-        else:
-            st.info("Nessun titolo in ipercomprato (<30) o ipervenduto (>70) oggi, nessuna email inviata.")
