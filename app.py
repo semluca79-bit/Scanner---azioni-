@@ -167,11 +167,11 @@ def mostra_scheda(d, espandi=False):
         st.markdown("#### 📈 Andamento Prezzo & Medie Mobili")
         t1, t2, t3 = st.tabs(["Giornaliero (1G)", "Mensile (1M)", "Annuale (1A)"])
         with t1:
-        disegna_grafico(d['storico_1d'])
+            disegna_grafico(d['storico_1d'])
         with t2:
-        disegna_grafico(d['storico_1m'])
+            disegna_grafico(d['storico_1m'])
         with t3:
-        disegna_grafico(d['storico_1y'])
+            disegna_grafico(d['storico_1y'])
 
         st.markdown("#### 📰 Ultime Notizie")
         if d['notizie']:
