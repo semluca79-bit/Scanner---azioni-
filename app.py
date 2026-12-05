@@ -1,6 +1,7 @@
 import streamlit as st
 import yfinance as yf
 import pandas as pd
+import Altair as alt
 import smtplib
 from urllib.parse import quote
 from email.mime.text import MIMEText
