@@ -194,9 +194,7 @@ if cerca and ticker_man:
         else:
             st.error("Titolo non trovato. Prova con il ticker esatto (es. AMP.MI).")
 
-    with st.spinner(f"Analisi di {ticker_man}..."):
-        res = analizza_titolo(ticker_man)
-        mostra_scheda(res, espandi=True) if res else st.error("Ticker non trovato.")
+    
 
 st.divider()
 st.subheader("📊 Scansione Indice / Portafoglio")
