@@ -35,7 +35,6 @@ def genera_lettura_titolo(d):
         spunti.append("🚀 **Forte Euforia:** Trend rialzista molto esteso; valutare trailing stop.")
     elif 45 <= rsi <= 65 and macd:
         spunti.append("📈 **Trend Sano:** Forza rialzista equilibrata senza eccessi.")
-
     if pd.notna(s50) and pd.notna(s200):
         if p > s50 > s200:
             spunti.append("🏛️ **Struttura Rialzista:** Prezzo sopra SMA 50 e SMA 200 (*Golden Cross* attiva).")
@@ -43,7 +42,6 @@ def genera_lettura_titolo(d):
             spunti.append("🐻 **Struttura Ribassista:** Prezzo sotto entrambe le medie (*Death Cross* attiva).")
         elif s200 < p < s50:
             spunti.append("⚖️ **Ritracciamento:** Trend di fondo positivo (sopra SMA 200), debolezza nel breve.")
-
     if pe and pe > 0:
         if pe < 12:
             spunti.append(f"💎 **Valutazione Contenuta:** P/E basso ({pe:.1f}x), potenziale titolo *Value*.")
@@ -71,7 +69,6 @@ def traduci(testo):
         return GoogleTranslator(source='auto', target='it').translate(testo)
     except Exception:
         return testo
-
 @st.cache_data(ttl=1800)
 def analizza_titolo(ticker, storico_pre=None):
     try:
@@ -164,7 +161,6 @@ def mostra_scheda(d, espandi=False):
                 st.markdown(f"- [{n['titolo']}]({n['link']}) *({n['editore']})*")
         else:
             st.caption("Nessuna notizia recente.")
-
 def invia_email(dest, mitt, pwd, ogg, corpo):
     msg = MIMEMultipart()
     msg['From'], msg['To'], msg['Subject'] = mitt, dest, ogg
@@ -184,3 +180,63 @@ with c_btn:
 if cerca and ticker_man:
     with st.spinner(f"Analisi di {ticker_man}..."):
         res = analizza_titolo(ticker_man)
+        mostra_scheda(res, espandi=True) if res else st.error("Ticker non trovato.")
+
+st.divider()
+st.subheader("📊 Scansione Indice / Portafoglio")
+ind_scelto = st.selectbox("Lista titoli", list(INDICI.keys()))
+f1, f2 = st.columns(2)
+with f1:
+    f_rsi = st.selectbox("Filtro RSI", ["Tutti", "Ipervenduti (< 30)", "Ipercomprati (> 70)"])
+with f2:
+    f_trend = st.selectbox("Filtro Trend", ["Tutti", "Golden Cross (P > SMA50 > SMA200)", "MACD Rialzista"])
+
+if st.button("Avvia Scansione", type="primary", use_container_width=True):
+    tks = INDICI[ind_scelto]
+    ris = []
+    with st.spinner("Scaricamento dati..."):
+        bulk = yf.download(tks, period="2y", group_by="ticker", progress=False)
+    bar = st.progress(0)
+    for i, t in enumerate(tks):
+        df_t = bulk[t].dropna(how='all') if len(tks) > 1 and t in bulk else None
+        d = analizza_titolo(t, storico_pre=df_t)
+        if d:
+            ris.append(d)
+        bar.progress((i + 1) / len(tks))
+    bar.empty()
+    if f_rsi == "Ipervenduti (< 30)":
+        ris = [r for r in ris if r['rsi'] < 30]
+    elif f_rsi == "Ipercomprati (> 70)":
+        ris = [r for r in ris if r['rsi'] > 70]
+    if f_trend == "Golden Cross (P > SMA50 > SMA200)":
+        ris = [r for r in ris if r['sma50'] and r['sma200'] and r['prezzo'] > r['sma50'] > r['sma200']]
+    elif f_trend == "MACD Rialzista":
+        ris = [r for r in ris if r['macd_bull']]
+    st.session_state['ris'] = ris
+    st.session_state['ind'] = ind_scelto
+
+if 'ris' in st.session_state:
+    salvati = st.session_state['ris']
+    if salvati:
+        st.success(f"Trovati {len(salvati)} titoli.")
+        df_rep = pd.DataFrame([{"Ticker": r['ticker'], "Azienda": r['nome'], "Prezzo (€)": round(r['prezzo'], 2), "RSI": round(r['rsi'], 1), "MACD": "Rialzista" if r['macd_bull'] else "Ribassista", "Sintesi": r['lettura'][0].replace("**", "")} for r in salvati])
+        st.dataframe(df_rep, use_container_width=True, hide_index=True)
+        st.download_button("📥 Scarica CSV", df_rep.to_csv(index=False).encode('utf-8'), "scanner.csv", "text/csv")
+        for r in salvati:
+            mostra_scheda(r, espandi=False)
+        st.divider()
+        with st.expander("✉️ Invia Report via Email"):
+            dest = st.text_input("Email Destinatario")
+            mitt = st.text_input("Tua Email Gmail")
+            pwd = st.text_input("Password App Google", type="password")
+            if st.button("Invia Report"):
+                if dest and mitt and pwd:
+                    testo = "\n".join([f"- {r['nome']}: {r['prezzo']:.2f}€ | RSI {r['rsi']:.1f} -> {r['lettura'][0].replace('**', '')}" for r in salvati])
+                    try:
+                        invia_email(dest, mitt, pwd, f"Report {st.session_state.get('ind', '')}", testo)
+                        st.success("Email inviata!")
+                    except Exception as e:
+                        st.error(f"Errore: {e}")
+    else:
+        st.warning("Nessun titolo soddisfa i filtri.")
+
