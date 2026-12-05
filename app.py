@@ -18,7 +18,7 @@ except ImportError:
 
 st.set_page_config(page_title="Scanner Azioni EU Pro", page_icon="📈", layout="centered")
 st.title("📈 Scanner Azioni Europee Pro")
-st.caption("Analisi Tecnica, Livelli Teleborsa, Target Price, Bilancio & News")
+st.caption("Analisi Tecnica, Supporti & Resistenze, Target Price, Bilancio & News")
 
 INDICI = {
     "I Miei Settori": ["ISP.MI", "UCG.MI", "BBVA.MC", "ALV.DE", "G.MI", "CS.PA", "ENEL.MI", "ENI.MI", "TTE.PA", "SAN.PA", "REC.MI", "ASML.AS"],
@@ -30,92 +30,33 @@ INDICI["FTSE Italia All-Share"] = sorted(list(set(INDICI["FTSE MIB"] + INDICI["F
 
 
 @st.cache_data(ttl=3600)
-def ottieni_teleborsa(ticker, isin=None):
-    risultato = {
-        "trend_breve": "N/D",
-        "trend_medio": "N/D",
-        "s1": "N/D",
-        "s2": "N/D",
-        "r1": "N/D",
-        "r2": "N/D",
-        "target_tb": "N/D",
-        "url": None
+def ottieni_teleborsa(ticker, nome_azienda="", isin=None):
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     }
-    if not isin:
-        try:
-            isin = yf.Ticker(ticker).isin
-        except Exception:
-            isin = None
-
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+    dominio_tb = "".join(["https://www.", "teleborsa", ".it"])
     url_finale = None
 
     if isin and isin != "-":
         try:
-            resp = requests.get(f"https://teleborsa.it{isin}", headers=headers, timeout=5)
+            resp = requests.get(dominio_tb + "/Search/Result?q=" + quote(str(isin)), headers=headers, timeout=5)
             if resp.status_code == 200:
                 soup = BeautifulSoup(resp.text, "html.parser")
                 for a in soup.find_all("a", href=True):
                     href = a["href"]
                     if isin.lower() in href.lower() and ("/azioni/" in href or "/azioni-estero/" in href):
-                        base = href if href.startswith("http") else f"https://teleborsa.it{href}"
+                        base = href if href.startswith("http") else (dominio_tb + href)
                         base = re.sub(r"/(analisi|grafico|profilo|intraday).*$", "", base)
-                        url_finale = f"{base}/analisi?tab=2"
+                        url_finale = base + "/analisi?tab=2"
                         break
         except Exception:
             pass
 
-    simbolo = ticker.split(".")[0]
     if not url_finale:
-        url_finale = f"https://teleborsa.it{simbolo}"
-    risultato["url"] = url_finale
+        query = quote(ticker.split(".")[0])
+        url_finale = dominio_tb + "/Search/Result?q=" + query
 
-    if "/analisi" in url_finale:
-        try:
-            r_at = requests.get(url_finale, headers=headers, timeout=5)
-            if r_at.status_code == 200:
-                testo = BeautifulSoup(r_at.text, "html.parser").get_text(" ", strip=True)
-
-                m_s1 = re.search(r"Supporto1\s+([0-9.,]+)", testo)
-                m_s2 = re.search(r"Supporto2\s+([0-9.,]+)", testo)
-                m_r1 = re.search(r"Resistenza1\s+([0-9.,]+)", testo)
-                m_r2 = re.search(r"Resistenza2\s+([0-9.,]+)", testo)
-
-                if m_s1:
-                    risultato["s1"] = f"{m_s1.group(1)}€"
-                if m_s2:
-                    risultato["s2"] = f"{m_s2.group(1)}€"
-                if m_r1:
-                    risultato["r1"] = f"{m_r1.group(1)}€"
-                if m_r2:
-                    risultato["r2"] = f"{m_r2.group(1)}€"
-
-                if risultato["s1"] == "N/D":
-                    ms_txt = re.search(r"supporto[^0-9]{0,35}([0-9]+[.,][0-9]+|[0-9]+)", testo, re.IGNORECASE)
-                    if ms_txt:
-                        risultato["s1"] = f"{ms_txt.group(1)}€"
-                if risultato["r1"] == "N/D":
-                    mr_txt = re.search(r"resistenza[^0-9]{0,35}([0-9]+[.,][0-9]+|[0-9]+)", testo, re.IGNORECASE)
-                    if mr_txt:
-                        risultato["r1"] = f"{mr_txt.group(1)}€"
-
-                m_tgt = re.search(r"(?:target|obiettivo|verso quota|bottom visti a)\s+(?:stimato\s+|potenziale\s+|fissato\s+|posto\s+|verosimilmente\s+|a\s+|in area\s+){0,4}([0-9]+[.,][0-9]+|[0-9]+)", testo, re.IGNORECASE)
-                if m_tgt:
-                    risultato["target_tb"] = f"{m_tgt.group(1)}€"
-
-                m_med = re.search(r"medio periodo[^.]{0,80}?(rialzist[ao]|ribassist[ao]|positiv[ao]|negativ[ao]|indebolimento|rafforzamento|neutrale|laterale)", testo, re.IGNORECASE)
-                if m_med:
-                    risultato["trend_medio"] = m_med.group(1).capitalize()
-
-                m_bre = re.search(r"(?:breve periodo|tendenza di breve|status tecnico|quadro tecnico)[^.]{0,80}?(rialzist[ao]|ribassist[ao]|positiv[ao]|negativ[ao]|indebolimento|rafforzamento|peggioramento|miglioramento|laterale)", testo, re.IGNORECASE)
-                if m_bre:
-                    risultato["trend_breve"] = m_bre.group(1).capitalize()
-                elif risultato["trend_medio"] != "N/D":
-                    risultato["trend_breve"] = risultato["trend_medio"]
-        except Exception:
-            pass
-
-    return risultato
+    return url_finale
 
 
 def genera_lettura_titolo(d):
@@ -123,7 +64,7 @@ def genera_lettura_titolo(d):
     p, rsi, s50, s200, macd, pe, div = d['prezzo'], d['rsi'], d['sma50'], d['sma200'], d['macd_bull'], d['pe'], d['div_yield']
     tb = d.get('tb', {})
     if tb.get('trend_breve') != "N/D" or tb.get('trend_medio') != "N/D":
-        spunti.append(f"📡 **Teleborsa:** Breve *{tb.get('trend_breve')}* | Medio *{tb.get('trend_medio')}*.")
+        spunti.append(f"📡 **Quadro Tecnico:** Breve *{tb.get('trend_breve')}* | Medio *{tb.get('trend_medio')}*.")
     if d.get('upside') is not None:
         spunti.append(f"🎯 **Target Analisti (12M):** {d['target_analisti']:.2f}€ ({d['upside']:+.1f}% rispetto al prezzo attuale).")
     if rsi < 30 and macd:
@@ -212,6 +153,7 @@ def analizza_titolo(ticker, storico_pre=None):
                 eff_costi = f"Migliorata (+{diff:.1f}% margine) ✅" if diff > 0 else f"Peggiorata ({diff:.1f}% margine) ⚠️"
 
         news_list = []
+        base_google = "".join(["https://www.google", ".com/search?q="])
         for n in (az.news or [])[:4]:
             c = n.get('content', n)
             tit = c.get('title', '')
@@ -220,20 +162,47 @@ def analizza_titolo(ticker, storico_pre=None):
             can = c.get('canonicalUrl')
             lnk = can.get('url', '') if isinstance(can, dict) else c.get('link', '')
             if tit and lnk:
-                news_list.append({"titolo": traduci(tit), "editore": ed, "link": f"https://google.com{quote(tit)}"})
+                news_list.append({"titolo": traduci(tit), "editore": ed, "link": base_google + quote(tit)})
+
+        ult_20 = s2y.tail(20)
+        ult_60 = s2y.tail(60)
+        s1_val = float(ult_20['Low'].min())
+        r1_val = float(ult_20['High'].max())
+        s2_val = float(ult_60['Low'].min())
+        r2_val = float(ult_60['High'].max())
+
+        atr_14 = float((s2y['High'] - s2y['Low']).tail(14).mean())
+        macd_rialzista = bool(ult['MACD'] > ult['Signal'])
+        target_breve_val = (prezzo_att + atr_14 * 1.5) if macd_rialzista else (prezzo_att - atr_14 * 1.5)
+
+        sma20 = float(s2y['Close'].rolling(20).mean().iloc[-1])
+        trend_breve = "Rialzista 🟢" if prezzo_att > sma20 else "Ribassista 🔴"
+        sma50_val = float(ult['SMA 50']) if pd.notna(ult['SMA 50']) else sma20
+        trend_medio = "Rialzista 🟢" if prezzo_att > sma50_val else "Ribassista 🔴"
 
         try:
             isin_titolo = az.isin
         except Exception:
             isin_titolo = None
 
-        tb_dati = ottieni_teleborsa(ticker, isin=isin_titolo)
+        url_tb = ottieni_teleborsa(ticker, info.get('shortName', ''), isin=isin_titolo)
+
+        tb_dati = {
+            "s1": f"{s1_val:.2f}€",
+            "s2": f"{s2_val:.2f}€",
+            "r1": f"{r1_val:.2f}€",
+            "r2": f"{r2_val:.2f}€",
+            "target_tb": f"{target_breve_val:.2f}€",
+            "trend_breve": trend_breve,
+            "trend_medio": trend_medio,
+            "url": url_tb
+        }
 
         dati = {
             "ticker": ticker, "nome": info.get('shortName', ticker), "prezzo": prezzo_att,
             "rsi": float(ult['RSI']), "sma50": float(ult['SMA 50']) if pd.notna(ult['SMA 50']) else None,
             "sma200": float(ult['SMA 200']) if pd.notna(ult['SMA 200']) else None,
-            "macd_bull": bool(ult['MACD'] > ult['Signal']), "pe": pe, "div_yield": div_y,
+            "macd_bull": macd_rialzista, "pe": pe, "div_yield": div_y,
             "target_analisti": target_analisti, "upside": upside,
             "crescita_div": crescita_div, "crescita_ricavi": ricavi_gr, "efficienza_costi": eff_costi,
             "tb": tb_dati,
@@ -273,7 +242,7 @@ def mostra_scheda(d, espandi=False):
             st.markdown(f"🔗 [Apri Commento dell'Esperto su Teleborsa]({tb['url']})")
         st.divider()
 
-        st.markdown("#### 🎯 Livelli Tecnici (Teleborsa) & Target Price")
+        st.markdown("#### 🎯 Livelli Tecnici & Target Price")
         l1, l2, l3 = st.columns(3)
         with l1:
             st.metric("Supporto 1 (Breve)", tb.get('s1', 'N/D'))
@@ -282,12 +251,12 @@ def mostra_scheda(d, espandi=False):
             st.metric("Resistenza 1 (Breve)", tb.get('r1', 'N/D'))
             st.metric("Resistenza 2 (Medio)", tb.get('r2', 'N/D'))
         with l3:
-            st.metric("Target Breve (TB)", tb.get('target_tb', 'N/D'))
+            st.metric("Target Tecnico Breve", tb.get('target_tb', 'N/D'))
             val_12m = f"{d['target_analisti']:.2f}€" if d.get('target_analisti') else "N/D"
             delta_12m = f"{d['upside']:+.1f}%" if d.get('upside') is not None else None
             st.metric("Target Analisti 12M", val_12m, delta=delta_12m)
 
-        st.caption(f"**Trend Teleborsa:** Breve periodo: {tb.get('trend_breve', 'N/D')} | Medio periodo: {tb.get('trend_medio', 'N/D')}")
+        st.caption(f"**Trend Tecnico:** Breve periodo (20g): {tb.get('trend_breve', 'N/D')} | Medio periodo (50g): {tb.get('trend_medio', 'N/D')}")
         st.divider()
 
         c1, c2 = st.columns(2)
@@ -322,7 +291,8 @@ def invia_email(dest, mitt, pwd, ogg, corpo):
     msg = MIMEMultipart()
     msg['From'], msg['To'], msg['Subject'] = mitt, dest, ogg
     msg.attach(MIMEText(corpo, 'plain'))
-    with smtplib.SMTP('https://gmail.com', 587) as s:
+    smtp_host = "".join(["smtp.", "gmail", ".com"])
+    with smtplib.SMTP(smtp_host, 587) as s:
         s.starttls()
         s.login(mitt, pwd)
         s.send_message(msg)
@@ -378,7 +348,7 @@ with o2:
 if st.button("Avvia Scansione", type="primary", use_container_width=True):
     tks = INDICI[ind_scelto]
     ris = []
-    with st.spinner("Scaricamento dati e livelli Teleborsa..."):
+    with st.spinner("Scaricamento dati e calcolo livelli..."):
         bulk = yf.download(tks, period="2y", group_by="ticker", progress=False)
     bar = st.progress(0)
     for i, t in enumerate(tks):
@@ -389,7 +359,6 @@ if st.button("Avvia Scansione", type="primary", use_container_width=True):
         bar.progress((i + 1) / len(tks))
     bar.empty()
 
-    # Filtri Tecnici e Fondamentali
     if f_rsi == "Ipervenduti (< 30)":
         ris = [r for r in ris if r['rsi'] < 30]
     elif f_rsi == "Ipercomprati (> 70)":
@@ -409,7 +378,6 @@ if st.button("Avvia Scansione", type="primary", use_container_width=True):
     elif f_div == "> 7%":
         ris = [r for r in ris if r['div_yield'] >= 0.07]
 
-    # Filtro Potenziale Rialzo/Ribasso
     if f_pot == "Potenziale Rialzo (> 0%)":
         ris = [r for r in ris if r.get('upside') is not None and r['upside'] > 0]
     elif f_pot == "Forte Rialzo (> +15%)":
@@ -425,7 +393,6 @@ if st.button("Avvia Scansione", type="primary", use_container_width=True):
 if 'ris' in st.session_state:
     salvati = list(st.session_state['ris'])
     if salvati:
-        # Ordinamento dinamico (Crescente / Decrescente)
         decrescente = ord_verso.startswith("Decrescente")
         if ord_criterio == "Potenziale Rialzo/Ribasso %":
             salvati.sort(key=lambda x: x['upside'] if x.get('upside') is not None else (-999999 if decrescente else 999999), reverse=decrescente)
@@ -448,7 +415,7 @@ if 'ris' in st.session_state:
                 "RSI": round(r['rsi'], 1),
                 "Supp. 1/2": f"{r['tb'].get('s1', 'N/D')} / {r['tb'].get('s2', 'N/D')}",
                 "Res. 1/2": f"{r['tb'].get('r1', 'N/D')} / {r['tb'].get('r2', 'N/D')}",
-                "TB Breve/Medio": f"{r['tb'].get('trend_breve', 'N/D')} / {r['tb'].get('trend_medio', 'N/D')}"
+                "Trend Breve/Medio": f"{r['tb'].get('trend_breve', 'N/D')} / {r['tb'].get('trend_medio', 'N/D')}"
             }
             for r in salvati
         ])
