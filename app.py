@@ -85,7 +85,9 @@ def analizza_titolo(ticker, storico_pre=None):
 
         info = az.info
         pe = info.get('trailingPE')
-        div_y = info.get('dividendYield', 0) or 0
+                raw_div = info.get('dividendYield', 0) or 0
+        div_y = raw_div / 100 if raw_div > 0.25 else raw_div
+
         ricavi_gr = info.get('revenueGrowth')
 
         crescita_div = "N/D"
@@ -178,6 +180,20 @@ with c_btn:
     cerca = st.button("Analizza", use_container_width=True)
 
 if cerca and ticker_man:
+    with st.spinner(f"Analisi di {ticker_man}..."):
+        res = analizza_titolo(ticker_man)
+        if not res:
+            try:
+                ricerca_yf = yf.Search(ticker_man, max_results=1).quotes
+                if ricerca_yf:
+                    res = analizza_titolo(ricerca_yf[0]['symbol'])
+            except Exception:
+                pass
+        if res:
+            mostra_scheda(res, espandi=True)
+        else:
+            st.error("Titolo non trovato. Prova con il ticker esatto (es. AMP.MI).")
+
     with st.spinner(f"Analisi di {ticker_man}..."):
         res = analizza_titolo(ticker_man)
         mostra_scheda(res, espandi=True) if res else st.error("Ticker non trovato.")
