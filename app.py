@@ -3,6 +3,9 @@ import yfinance as yf
 import pandas as pd
 import altair as alt
 import smtplib
+import requests
+import re
+from bs4 import BeautifulSoup
 from urllib.parse import quote
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
@@ -20,16 +23,35 @@ st.caption("Analisi Tecnica, Lettura Automatica, Bilancio & News in Italiano")
 INDICI = {
     "I Miei Settori": ["ISP.MI", "UCG.MI", "BBVA.MC", "ALV.DE", "G.MI", "CS.PA", "ENEL.MI", "ENI.MI", "TTE.PA", "SAN.PA", "REC.MI", "ASML.AS"],
     "FTSE MIB": ["A2A.MI", "AMP.MI", "AZM.MI", "BGN.MI", "BMED.MI", "BAMI.MI", "BPE.MI", "BC.MI", "CPR.MI", "DIA.MI", "ENEL.MI", "ENI.MI", "ERG.MI", "RACE.MI", "FBK.MI", "G.MI", "HER.MI", "IP.MI", "ISP.MI", "INW.MI", "IG.MI", "IVG.MI", "LDO.MI", "MB.MI", "MONC.MI", "NEXI.MI", "PIRC.MI", "PST.MI", "PRY.MI", "REC.MI", "SPM.MI", "SRG.MI", "STLAM.MI", "STMMI.MI", "TIT.MI", "TEN.MI", "TRN.MI", "UCG.MI", "UNI.MI", "UNP.MI"],
-    
     "Euro Stoxx 50": ["ADS.DE", "ADYEN.AS", "AI.PA", "AIR.PA", "ALV.DE", "ABI.BR", "ASML.AS", "CS.PA", "BAS.DE", "BAYN.DE", "BBVA.MC", "BMW.DE", "BNP.PA", "CRG.IR", "BN.PA", "DB1.DE", "DHL.DE", "DTE.DE", "ENEL.MI", "ENI.MI", "EL.PA", "RACE.MI", "FLTR.IR", "RMS.PA", "IBE.MC", "ITX.MC", "IFX.DE", "INGA.AS", "ISP.MI", "KER.PA", "OR.PA", "MC.PA", "MBG.DE", "MUV2.DE", "NDA-FI.HE", "PRX.AS", "SAF.PA", "SGO.PA", "SAN.PA", "SAN.MC", "SAP.DE", "SU.PA", "SIE.DE", "STLAM.MI", "TTE.PA", "UCG.MI", "VOW3.DE", "WKL.AS", "VNA.DE", "NOKIA.HE"],
     "FTSE Italia Mid Cap": ["ACE.MI", "ALV.MI", "ANIM.MI", "ASC.MI", "AST.MI", "AVIO.MI", "BF.MI", "BFF.MI", "BRE.MI", "BZU.MI", "CAI.MI", "CEM.MI", "CE.MI", "CERV.MI", "CMB.MI", "DAN.MI", "DAT.MI", "DLG.MI", "DIS.MI", "ELN.MI", "ENAV.MI", "ERG.MI", "FNM.MI", "FILA.MI", "GARO.MI", "GVS.MI", "IGD.MI", "IMA.MI", "INTER.MI", "IREN.MI", "ITM.MI", "JUVE.MI", "LUCE.MI", "MARR.MI", "MFEB.MI", "MOL.MI", "MONC.MI", "OVS.MI", "PHIL.MI", "PIAG.MI", "RCS.MI", "REY.MI", "SFL.MI", "SAL.MI", "SES.MI", "SOL.MI", "TIP.MI", "TGYM.MI", "TIN.MI", "WIIT.MI"]
 }
 INDICI["FTSE Italia All-Share"] = sorted(list(set(INDICI["FTSE MIB"] + INDICI["FTSE Italia Mid Cap"])))
 
 
+@st.cache_data(ttl=3600)
+def ottieni_teleborsa(ticker):
+    if not ticker.endswith(".MI"):
+        return "N/D (Solo ITA)", None
+    simbolo = ticker.replace(".MI", "").lower()
+    url = f"https://teleborsa.it{simbolo}/analisi-tecnica"
+    try:
+        resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=5)
+        if resp.status_code == 200:
+            testo = BeautifulSoup(resp.text, "html.parser").get_text(" ", strip=True)
+            match = re.search(r"(Tendenza\s+(?:rialzista|ribassista|laterale)|Forte\s+(?:acquisto|vendita)|Neutrale)", testo, re.IGNORECASE)
+            if match:
+                return match.group(1).capitalize(), url
+    except Exception:
+        pass
+    return "N/D", url
+
+
 def genera_lettura_titolo(d):
     spunti = []
     p, rsi, s50, s200, macd, pe, div = d['prezzo'], d['rsi'], d['sma50'], d['sma200'], d['macd_bull'], d['pe'], d['div_yield']
+    if d.get('teleborsa') not in [None, "N/D", "N/D (Solo ITA)"]:
+        spunti.append(f"📡 **Teleborsa:** {d['teleborsa']}.")
     if rsi < 30 and macd:
         spunti.append("🟢 **Possibile Rimbalzo:** Ipervenduto con MACD in girata rialzista.")
     elif rsi < 30 and not macd:
@@ -55,7 +77,6 @@ def genera_lettura_titolo(d):
     if div and div > 0.045:
         spunti.append(f"💰 **Alto Dividendo:** Rendimento cedolare interessante ({div*100:.2f}%).")
     return spunti if spunti else ["⚪ **Fase Laterale:** Nessun segnale tecnico estremo rilevato."]
-
 def calcola_tecnici(df):
     delta = df['Close'].diff()
     gain = delta.where(delta > 0, 0).rolling(14).mean()
@@ -67,6 +88,7 @@ def calcola_tecnici(df):
     df['SMA 200'] = df['Close'].rolling(200).mean()
     return df
 
+
 def traduci(testo):
     if not TRADUTTORE_ATTIVO or not testo:
         return testo
@@ -74,6 +96,8 @@ def traduci(testo):
         return GoogleTranslator(source='auto', target='it').translate(testo)
     except Exception:
         return testo
+
+
 @st.cache_data(ttl=1800)
 def analizza_titolo(ticker, storico_pre=None):
     try:
@@ -119,7 +143,9 @@ def analizza_titolo(ticker, storico_pre=None):
             can = c.get('canonicalUrl')
             lnk = can.get('url', '') if isinstance(can, dict) else c.get('link', '')
             if tit and lnk:
-                news_list.append({"titolo": traduci(tit), "editore": ed, "link": f"https://google.com{quote(lnk, safe='')}"})
+                news_list.append({"titolo": traduci(tit), "editore": ed, "link": f"https://google.com{quote(tit)}"})
+
+        tb_giudizio, tb_url = ottieni_teleborsa(ticker)
 
         dati = {
             "ticker": ticker, "nome": info.get('shortName', ticker), "prezzo": float(ult['Close']),
@@ -127,12 +153,15 @@ def analizza_titolo(ticker, storico_pre=None):
             "sma200": float(ult['SMA 200']) if pd.notna(ult['SMA 200']) else None,
             "macd_bull": bool(ult['MACD'] > ult['Signal']), "pe": pe, "div_yield": div_y,
             "crescita_div": crescita_div, "crescita_ricavi": ricavi_gr, "efficienza_costi": eff_costi,
+            "teleborsa": tb_giudizio, "url_teleborsa": tb_url,
             "storico_1d": s1d, "storico_1m": s1m, "storico_1y": s1y, "notizie": news_list
         }
         dati["lettura"] = genera_lettura_titolo(dati)
         return dati
     except Exception:
         return None
+
+
 def disegna_grafico(df):
     df_reset = df.reset_index()
     col_data = df_reset.columns[0]
@@ -155,6 +184,8 @@ def mostra_scheda(d, espandi=False):
         st.markdown("#### 🧠 Lettura Automatica")
         for s in d['lettura']:
             st.markdown(f"- {s}")
+        if d.get('url_teleborsa'):
+            st.markdown(f"🔗 [Vedi Analisi Tecnica completa su Teleborsa]({d['url_teleborsa']})")
         st.divider()
         c1, c2 = st.columns(2)
         with c1:
@@ -164,7 +195,7 @@ def mostra_scheda(d, espandi=False):
             st.metric("SMA 50 gg", f"{d['sma50']:.2f}€" if d['sma50'] else "N/D")
         with c2:
             st.metric("Trend MACD", "Rialzista 🟢" if d['macd_bull'] else "Ribassista 🔴")
-            st.metric("Crescita Ricavi", f"{d['crescita_ricavi']*100:.1f}%" if d['crescita_ricavi'] else "N/D")
+            st.metric("Teleborsa AT", d.get('teleborsa', 'N/D'))
             st.write(f"**Dividendo:** {d['crescita_div']}")
             st.metric("SMA 200 gg", f"{d['sma200']:.2f}€" if d['sma200'] else "N/D")
         st.info(f"**Efficienza Costi:** {d['efficienza_costi']}")
@@ -192,6 +223,7 @@ def invia_email(dest, mitt, pwd, ogg, corpo):
         s.login(mitt, pwd)
         s.send_message(msg)
 
+
 st.subheader("🔍 Cerca un'azione al volo")
 c_ric, c_btn = st.columns([3, 1])
 with c_ric:
@@ -214,16 +246,16 @@ if cerca and ticker_man:
         else:
             st.error("Titolo non trovato. Prova con il ticker esatto (es. AMP.MI).")
 
-    
-
 st.divider()
 st.subheader("📊 Scansione Indice / Portafoglio")
 ind_scelto = st.selectbox("Lista titoli", list(INDICI.keys()))
-f1, f2 = st.columns(2)
+f1, f2, f3 = st.columns(3)
 with f1:
     f_rsi = st.selectbox("Filtro RSI", ["Tutti", "Ipervenduti (< 30)", "Ipercomprati (> 70)"])
 with f2:
     f_trend = st.selectbox("Filtro Trend", ["Tutti", "Golden Cross (P > SMA50 > SMA200)", "MACD Rialzista"])
+with f3:
+    f_div = st.selectbox("Filtro Dividendo", ["Tutti", "> 0% (Con dividendo)", "> 3%", "> 5%", "> 7%"])
 
 if st.button("Avvia Scansione", type="primary", use_container_width=True):
     tks = INDICI[ind_scelto]
@@ -246,6 +278,14 @@ if st.button("Avvia Scansione", type="primary", use_container_width=True):
         ris = [r for r in ris if r['sma50'] and r['sma200'] and r['prezzo'] > r['sma50'] > r['sma200']]
     elif f_trend == "MACD Rialzista":
         ris = [r for r in ris if r['macd_bull']]
+    if f_div == "> 0% (Con dividendo)":
+        ris = [r for r in ris if r['div_yield'] > 0]
+    elif f_div == "> 3%":
+        ris = [r for r in ris if r['div_yield'] >= 0.03]
+    elif f_div == "> 5%":
+        ris = [r for r in ris if r['div_yield'] >= 0.05]
+    elif f_div == "> 7%":
+        ris = [r for r in ris if r['div_yield'] >= 0.07]
     st.session_state['ris'] = ris
     st.session_state['ind'] = ind_scelto
 
@@ -253,7 +293,19 @@ if 'ris' in st.session_state:
     salvati = st.session_state['ris']
     if salvati:
         st.success(f"Trovati {len(salvati)} titoli.")
-        df_rep = pd.DataFrame([{"Ticker": r['ticker'], "Azienda": r['nome'], "Prezzo (€)": round(r['prezzo'], 2), "RSI": round(r['rsi'], 1), "MACD": "Rialzista" if r['macd_bull'] else "Ribassista", "Sintesi": r['lettura'][0].replace("**", "")} for r in salvati])
+        df_rep = pd.DataFrame([
+            {
+                "Ticker": r['ticker'],
+                "Azienda": r['nome'],
+                "Prezzo (€)": round(r['prezzo'], 2),
+                "Div %": round(r['div_yield'] * 100, 2),
+                "RSI": round(r['rsi'], 1),
+                "MACD": "Rialzista" if r['macd_bull'] else "Ribassista",
+                "Teleborsa": r['teleborsa'],
+                "Sintesi": r['lettura'][0].replace("**", "")
+            }
+            for r in salvati
+        ])
         st.dataframe(df_rep, use_container_width=True, hide_index=True)
         st.download_button("📥 Scarica CSV", df_rep.to_csv(index=False).encode('utf-8'), "scanner.csv", "text/csv")
         for r in salvati:
@@ -265,7 +317,7 @@ if 'ris' in st.session_state:
             pwd = st.text_input("Password App Google", type="password")
             if st.button("Invia Report"):
                 if dest and mitt and pwd:
-                    testo = "\n".join([f"- {r['nome']}: {r['prezzo']:.2f}€ | RSI {r['rsi']:.1f} -> {r['lettura'][0].replace('**', '')}" for r in salvati])
+                    testo = "\n".join([f"- {r['nome']}: {r['prezzo']:.2f}€ | Div {r['div_yield']*100:.2f}% | RSI {r['rsi']:.1f} | TB: {r['teleborsa']} -> {r['lettura'][0].replace('**', '')}" for r in salvati])
                     try:
                         invia_email(dest, mitt, pwd, f"Report {st.session_state.get('ind', '')}", testo)
                         st.success("Email inviata!")
@@ -273,4 +325,3 @@ if 'ris' in st.session_state:
                         st.error(f"Errore: {e}")
     else:
         st.warning("Nessun titolo soddisfa i filtri.")
-
