@@ -12,12 +12,10 @@ try:
 except ImportError:
     TRADUTTORE_ATTIVO = False
 
-# --- CONFIGURAZIONE PAGINA ---
 st.set_page_config(page_title="Scanner Azioni EU Pro", page_icon="📈", layout="centered")
 st.title("📈 Scanner Azioni Europee Pro")
 st.caption("Analisi Tecnica, Lettura Automatica, Bilancio & News in Italiano")
 
-# --- DIZIONARIO INDICI ---
 INDICI = {
     "I Miei Settori (Banche, Assic., Energia, Pharma, Tech)": [
         "ISP.MI", "UCG.MI", "BBVA.MC", 
@@ -44,7 +42,6 @@ INDICI = {
     ]
 }
 
-# --- MOTORE DI LETTURA INTERPRETATIVA ---
 def genera_lettura_titolo(dati):
     spunti = []
     prezzo = dati['prezzo']
@@ -55,7 +52,6 @@ def genera_lettura_titolo(dati):
     pe = dati['pe']
     div_yield = dati['div_yield']
 
-    # 1. Analisi Momentum (RSI + MACD)
     if rsi < 30 and macd_bull:
         spunti.append("🟢 **Possibile Rimbalzo:** Titolo in ipervenduto con MACD che gira al rialzo (segnale di inversione).")
     elif rsi < 30 and not macd_bull:
@@ -67,7 +63,6 @@ def genera_lettura_titolo(dati):
     elif 45 <= rsi <= 65 and macd_bull:
         spunti.append("📈 **Trend Sano:** Forza rialzista equilibrata senza eccessi di ipercomprato.")
 
-    # 2. Analisi Medie Mobili (Trend di medio/lungo periodo)
     if pd.notna(sma50) and pd.notna(sma200):
         if prezzo > sma50 > sma200:
             spunti.append("🏛️ **Struttura Rialzista:** Prezzo sopra entrambe le medie mobili (configurazione *Golden Cross* attiva).")
@@ -76,7 +71,6 @@ def genera_lettura_titolo(dati):
         elif prezzo > sma200 and prezzo < sma50:
             spunti.append("⚖️ **Ritracciamento:** Trend di fondo positivo (sopra SMA 200), ma debolezza nel breve periodo.")
 
-    # 3. Lettura Fondamentale (Valutazione & Rendimento)
     if pe and pe > 0:
         if pe < 12:
             spunti.append(f"💎 **Valutazione Contenuta:** Multiplo P/E basso ({pe:.1f}x), potenziale titolo *Value*.")
@@ -91,7 +85,6 @@ def genera_lettura_titolo(dati):
 
     return spunti
 
-# --- FUNZIONI DI CALCOLO ---
 def calcola_tecnici(df):
     delta = df['Close'].diff()
     guadagno = delta.where(delta > 0, 0).rolling(window=14).mean()
@@ -136,14 +129,12 @@ def analizza_titolo(ticker, storico_precaricato=None):
         storico_1d_raw = azione.history(period="1d", interval="15m")
         storico_1d = (storico_2y.tail(2) if storico_1d_raw.empty else storico_1d_raw)[['Close']].rename(columns=colonne_grafico)
 
-        # Dati fondamentali
         info = azione.info
         nome = info.get('shortName', ticker)
         pe = info.get('trailingPE')
         div_yield = info.get('dividendYield', 0) or 0
         crescita_ricavi = info.get('revenueGrowth')
         
-        # Trend Dividendi
         crescita_div = "N/D"
         dividendi = azione.dividends
         if not dividendi.empty:
@@ -157,7 +148,6 @@ def analizza_titolo(ticker, storico_precaricato=None):
                 else:
                     crescita_div = "In calo 📉"
 
-        # Efficienza Costi
         efficienza_costi = "N/D"
         bilancio = azione.financials
         if not bilancio.empty and {'Operating Income', 'Total Revenue'}.issubset(bilancio.index):
@@ -169,7 +159,6 @@ def analizza_titolo(ticker, storico_precaricato=None):
                 diff = (margine_att - margine_prec) * 100
                 efficienza_costi = f"Migliorata (+{diff:.1f}% margine) ✅" if diff > 0 else f"Peggiorata ({diff:.1f}% margine) ⚠️"
 
-        # Notizie
         notizie_formattate = []
         for n in (azione.news or [])[:4]:
             contenuto = n.get('content', n)
@@ -219,3 +208,12 @@ def mostra_scheda_titolo(dati, espandi=False):
     with st.expander(f"**{dati['nome']}** ({dati['prezzo']:.2f}€) | {badge_rsi}", expanded=espandi):
         st.markdown("#### 🧠 Lettura Automatica")
         for spunto in dati['lettura']:
+            st.markdown(f"- {spunto}")
+
+        st.divider()
+
+        col1, col2 = st.columns(2)
+        with col1:
+            st.metric("RSI (14 gg)", f"{rsi:.1f}")
+            st.metric("P/E Ratio", f"{dati['pe']:.1f}" if dati['pe'] else "N/D")
+            st.metric("Dividendo %", f"{dati['div_yield']*100:.2f}%" if dati['div_yield'] else "0%")
