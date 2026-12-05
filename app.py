@@ -129,6 +129,20 @@ def analizza_titolo(ticker, storico_pre=None):
         return dati
     except Exception:
         return None
+def disegna_grafico(df):
+    df_reset = df.reset_index()
+    col_data = df_reset.columns[0]
+    df_melt = df_reset.melt(id_vars=[col_data], var_name='Indicatore', value_name='Valore').dropna()
+    chart = alt.Chart(df_melt).mark_line().encode(
+        x=alt.X(f'{col_data}:T', title=''),
+        y=alt.Y('Valore:Q', scale=alt.Scale(zero=False), title='Prezzo (€)'),
+        color=alt.Color('Indicatore:N', scale=alt.Scale(
+            domain=['Prezzo', 'SMA 50', 'SMA 200'],
+            range=['#29b5e8', '#ff9f36', '#ff2b2b']
+        ))
+    ).properties(height=220)
+    st.altair_chart(chart, use_container_width=True)
+
 
 def mostra_scheda(d, espandi=False):
     rsi = d['rsi']
@@ -153,11 +167,12 @@ def mostra_scheda(d, espandi=False):
         st.markdown("#### 📈 Andamento Prezzo & Medie Mobili")
         t1, t2, t3 = st.tabs(["Giornaliero (1G)", "Mensile (1M)", "Annuale (1A)"])
         with t1:
-            st.line_chart(d['storico_1d'], height=200)
+        disegna_grafico(d['storico_1d'])
         with t2:
-            st.line_chart(d['storico_1m'], height=200, color=["#29b5e8", "#ff9f36", "#ff2b2b"])
+        disegna_grafico(d['storico_1m'])
         with t3:
-            st.line_chart(d['storico_1y'], height=200, color=["#29b5e8", "#ff9f36", "#ff2b2b"])
+        disegna_grafico(d['storico_1y'])
+
         st.markdown("#### 📰 Ultime Notizie")
         if d['notizie']:
             for n in d['notizie']:
