@@ -17,92 +17,54 @@ st.title("📈 Scanner Azioni Europee Pro")
 st.caption("Analisi Tecnica, Lettura Automatica, Bilancio & News in Italiano")
 
 INDICI = {
-    "I Miei Settori (Banche, Assic., Energia, Pharma, Tech)": [
-        "ISP.MI", "UCG.MI", "BBVA.MC", 
-        "ALV.DE", "G.MI", "CS.PA", 
-        "ENEL.MI", "ENI.MI", "TTE.PA", 
-        "SAN.PA", "REC.MI", "ASML.AS"
-    ],
-    "FTSE MIB (40 Titoli)": [
-        "A2A.MI", "AMP.MI", "AZM.MI", "BGN.MI", "BMED.MI", "BAMI.MI", "BPE.MI", 
-        "BC.MI", "CPR.MI", "DIA.MI", "ENEL.MI", "ENI.MI", "ERG.MI", "RACE.MI", 
-        "FBK.MI", "G.MI", "HER.MI", "IP.MI", "ISP.MI", "INW.MI", "IG.MI", 
-        "IVG.MI", "LDO.MI", "MB.MI", "MONC.MI", "NEXI.MI", "PIRC.MI", "PST.MI", 
-        "PRY.MI", "REC.MI", "SPM.MI", "SRG.MI", "STLAM.MI", "STMMI.MI", 
-        "TIT.MI", "TEN.MI", "TRN.MI", "UCG.MI", "UNI.MI", "UNP.MI"
-    ],
-    "Euro Stoxx 50 (50 Titoli)": [
-        "ADS.DE", "ADYEN.AS", "AI.PA", "AIR.PA", "ALV.DE", "ABI.BR", "ASML.AS", 
-        "CS.PA", "BAS.DE", "BAYN.DE", "BBVA.MC", "BMW.DE", "BNP.PA", "CRG.IR", 
-        "BN.PA", "DB1.DE", "DHL.DE", "DTE.DE", "ENEL.MI", "ENI.MI", "EL.PA", 
-        "RACE.MI", "FLTR.IR", "RMS.PA", "IBE.MC", "ITX.MC", "IFX.DE", "INGA.AS", 
-        "ISP.MI", "KER.PA", "OR.PA", "MC.PA", "MBG.DE", "MUV2.DE", "NDA-FI.HE", 
-        "PRX.AS", "SAF.PA", "SGO.PA", "SAN.PA", "SAN.MC", "SAP.DE", "SU.PA", 
-        "SIE.DE", "STLAM.MI", "TTE.PA", "UCG.MI", "VOW3.DE", "WKL.AS", "VNA.DE", "NOKIA.HE"
-    ]
+    "I Miei Settori": ["ISP.MI", "UCG.MI", "BBVA.MC", "ALV.DE", "G.MI", "CS.PA", "ENEL.MI", "ENI.MI", "TTE.PA", "SAN.PA", "REC.MI", "ASML.AS"],
+    "FTSE MIB": ["A2A.MI", "AMP.MI", "AZM.MI", "BGN.MI", "BMED.MI", "BAMI.MI", "BPE.MI", "BC.MI", "CPR.MI", "DIA.MI", "ENEL.MI", "ENI.MI", "ERG.MI", "RACE.MI", "FBK.MI", "G.MI", "HER.MI", "IP.MI", "ISP.MI", "INW.MI", "IG.MI", "IVG.MI", "LDO.MI", "MB.MI", "MONC.MI", "NEXI.MI", "PIRC.MI", "PST.MI", "PRY.MI", "REC.MI", "SPM.MI", "SRG.MI", "STLAM.MI", "STMMI.MI", "TIT.MI", "TEN.MI", "TRN.MI", "UCG.MI", "UNI.MI", "UNP.MI"],
+    "Euro Stoxx 50": ["ADS.DE", "ADYEN.AS", "AI.PA", "AIR.PA", "ALV.DE", "ABI.BR", "ASML.AS", "CS.PA", "BAS.DE", "BAYN.DE", "BBVA.MC", "BMW.DE", "BNP.PA", "CRG.IR", "BN.PA", "DB1.DE", "DHL.DE", "DTE.DE", "ENEL.MI", "ENI.MI", "EL.PA", "RACE.MI", "FLTR.IR", "RMS.PA", "IBE.MC", "ITX.MC", "IFX.DE", "INGA.AS", "ISP.MI", "KER.PA", "OR.PA", "MC.PA", "MBG.DE", "MUV2.DE", "NDA-FI.HE", "PRX.AS", "SAF.PA", "SGO.PA", "SAN.PA", "SAN.MC", "SAP.DE", "SU.PA", "SIE.DE", "STLAM.MI", "TTE.PA", "UCG.MI", "VOW3.DE", "WKL.AS", "VNA.DE", "NOKIA.HE"]
 }
 
-def genera_lettura_titolo(dati):
+def genera_lettura_titolo(d):
     spunti = []
-    prezzo = dati['prezzo']
-    rsi = dati['rsi']
-    sma50 = dati['sma50']
-    sma200 = dati['sma200']
-    macd_bull = dati['macd_bull']
-    pe = dati['pe']
-    div_yield = dati['div_yield']
+    p, rsi, s50, s200, macd, pe, div = d['prezzo'], d['rsi'], d['sma50'], d['sma200'], d['macd_bull'], d['pe'], d['div_yield']
+    if rsi < 30 and macd:
+        spunti.append("🟢 **Possibile Rimbalzo:** Ipervenduto con MACD in girata rialzista.")
+    elif rsi < 30 and not macd:
+        spunti.append("🟠 **Coltello che cade:** Forte ipervenduto ma trend ancora ribassista.")
+    elif rsi > 70 and not macd:
+        spunti.append("🔴 **Rischio Correzione:** Titolo tirato (ipercomprato) con momentum in calo.")
+    elif rsi > 70 and macd:
+        spunti.append("🚀 **Forte Euforia:** Trend rialzista molto esteso; valutare trailing stop.")
+    elif 45 <= rsi <= 65 and macd:
+        spunti.append("📈 **Trend Sano:** Forza rialzista equilibrata senza eccessi.")
 
-    if rsi < 30 and macd_bull:
-        spunti.append("🟢 **Possibile Rimbalzo:** Titolo in ipervenduto con MACD che gira al rialzo (segnale di inversione).")
-    elif rsi < 30 and not macd_bull:
-        spunti.append("🟠 **Coltello che cade:** Forte ipervenduto ma trend ancora ribassista; attendere conferma prima di entrare.")
-    elif rsi > 70 and not macd_bull:
-        spunti.append("🔴 **Rischio Correzione:** Titolo tirato (ipercomprato) con momentum in indebolimento.")
-    elif rsi > 70 and macd_bull:
-        spunti.append("🚀 **Forte Euforia:** Trend fortemente rialzista ma prezzi molto estesi; valutare trailing stop.")
-    elif 45 <= rsi <= 65 and macd_bull:
-        spunti.append("📈 **Trend Sano:** Forza rialzista equilibrata senza eccessi di ipercomprato.")
-
-    if pd.notna(sma50) and pd.notna(sma200):
-        if prezzo > sma50 > sma200:
-            spunti.append("🏛️ **Struttura Rialzista:** Prezzo sopra entrambe le medie mobili (configurazione *Golden Cross* attiva).")
-        elif prezzo < sma50 < sma200:
-            spunti.append("🐻 **Struttura Ribassista:** Prezzo sotto entrambe le medie (configurazione *Death Cross* attiva).")
-        elif prezzo > sma200 and prezzo < sma50:
-            spunti.append("⚖️ **Ritracciamento:** Trend di fondo positivo (sopra SMA 200), ma debolezza nel breve periodo.")
+    if pd.notna(s50) and pd.notna(s200):
+        if p > s50 > s200:
+            spunti.append("🏛️ **Struttura Rialzista:** Prezzo sopra SMA 50 e SMA 200 (*Golden Cross* attiva).")
+        elif p < s50 < s200:
+            spunti.append("🐻 **Struttura Ribassista:** Prezzo sotto entrambe le medie (*Death Cross* attiva).")
+        elif s200 < p < s50:
+            spunti.append("⚖️ **Ritracciamento:** Trend di fondo positivo (sopra SMA 200), debolezza nel breve.")
 
     if pe and pe > 0:
         if pe < 12:
-            spunti.append(f"💎 **Valutazione Contenuta:** Multiplo P/E basso ({pe:.1f}x), potenziale titolo *Value*.")
+            spunti.append(f"💎 **Valutazione Contenuta:** P/E basso ({pe:.1f}x), potenziale titolo *Value*.")
         elif pe > 30:
-            spunti.append(f"⚠️ **Valutazione Esigente:** P/E elevato ({pe:.1f}x), il mercato sconta forte crescita futura.")
-
-    if div_yield and div_yield > 0.045:
-        spunti.append(f"💰 **Alto Dividendo:** Rendimento cedolare interessante ({div_yield*100:.2f}%).")
-
-    if not spunti:
-        spunti.append("⚪ **Fase Laterale:** Nessun segnale tecnico estremo o anomalia fondamentale rilevata.")
-
-    return spunti
+            spunti.append(f"⚠️ **Valutazione Esigente:** P/E elevato ({pe:.1f}x).")
+    if div and div > 0.045:
+        spunti.append(f"💰 **Alto Dividendo:** Rendimento cedolare interessante ({div*100:.2f}%).")
+    return spunti if spunti else ["⚪ **Fase Laterale:** Nessun segnale tecnico estremo rilevato."]
 
 def calcola_tecnici(df):
     delta = df['Close'].diff()
-    guadagno = delta.where(delta > 0, 0).rolling(window=14).mean()
-    perdita = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
-    
-    rs = guadagno / perdita.replace(0, pd.NA)
-    df['RSI'] = (100 - (100 / (1 + rs))).fillna(100)
-    
-    ema12 = df['Close'].ewm(span=12, adjust=False).mean()
-    ema26 = df['Close'].ewm(span=26, adjust=False).mean()
-    df['MACD'] = ema12 - ema26
+    gain = delta.where(delta > 0, 0).rolling(14).mean()
+    loss = (-delta.where(delta < 0, 0)).rolling(14).mean()
+    df['RSI'] = (100 - (100 / (1 + gain / loss.replace(0, pd.NA)))).fillna(100)
+    df['MACD'] = df['Close'].ewm(span=12, adjust=False).mean() - df['Close'].ewm(span=26, adjust=False).mean()
     df['Signal'] = df['MACD'].ewm(span=9, adjust=False).mean()
-    
-    df['SMA 50'] = df['Close'].rolling(window=50).mean()
-    df['SMA 200'] = df['Close'].rolling(window=200).mean()
+    df['SMA 50'] = df['Close'].rolling(50).mean()
+    df['SMA 200'] = df['Close'].rolling(200).mean()
     return df
 
-def traduci_in_italiano(testo):
+def traduci(testo):
     if not TRADUTTORE_ATTIVO or not testo:
         return testo
     try:
@@ -111,109 +73,114 @@ def traduci_in_italiano(testo):
         return testo
 
 @st.cache_data(ttl=1800)
-def analizza_titolo(ticker, storico_precaricato=None):
+def analizza_titolo(ticker, storico_pre=None):
     try:
-        azione = yf.Ticker(ticker)
-        storico_2y = storico_precaricato if storico_precaricato is not None else azione.history(period="2y")
-        
-        if storico_2y is None or storico_2y.empty or len(storico_2y) < 26:
+        az = yf.Ticker(ticker)
+        s2y = storico_pre if storico_pre is not None else az.history(period="2y")
+        if s2y is None or s2y.empty or len(s2y) < 26:
             return None
-            
-        storico_2y = calcola_tecnici(storico_2y.copy())
-        ultimo = storico_2y.iloc[-1]
-        
-        colonne_grafico = {'Close': 'Prezzo'}
-        storico_1y = storico_2y.tail(252)[['Close', 'SMA 50', 'SMA 200']].rename(columns=colonne_grafico)
-        storico_1m = storico_2y.tail(22)[['Close', 'SMA 50', 'SMA 200']].rename(columns=colonne_grafico)
-        
-        storico_1d_raw = azione.history(period="1d", interval="15m")
-        storico_1d = (storico_2y.tail(2) if storico_1d_raw.empty else storico_1d_raw)[['Close']].rename(columns=colonne_grafico)
+        s2y = calcola_tecnici(s2y.copy())
+        ult = s2y.iloc[-1]
+        s1y = s2y.tail(252)[['Close', 'SMA 50', 'SMA 200']].rename(columns={'Close': 'Prezzo'})
+        s1m = s2y.tail(22)[['Close', 'SMA 50', 'SMA 200']].rename(columns={'Close': 'Prezzo'})
+        s1d_raw = az.history(period="1d", interval="15m")
+        s1d = (s2y.tail(2) if s1d_raw.empty else s1d_raw)[['Close']].rename(columns={'Close': 'Prezzo'})
 
-        info = azione.info
-        nome = info.get('shortName', ticker)
+        info = az.info
         pe = info.get('trailingPE')
-        div_yield = info.get('dividendYield', 0) or 0
-        crescita_ricavi = info.get('revenueGrowth')
-        
+        div_y = info.get('dividendYield', 0) or 0
+        ricavi_gr = info.get('revenueGrowth')
+
         crescita_div = "N/D"
-        dividendi = azione.dividends
-        if not dividendi.empty:
-            div_annuali = dividendi.resample('YE').sum()
-            if len(div_annuali) >= 3:
-                ultimo_anno, anno_prec = div_annuali.iloc[-2], div_annuali.iloc[-3]
-                if ultimo_anno > anno_prec:
-                    crescita_div = "In crescita 📈"
-                elif ultimo_anno == anno_prec:
-                    crescita_div = "Stabile ➖"
-                else:
-                    crescita_div = "In calo 📉"
+        divs = az.dividends
+        if not divs.empty:
+            div_ann = divs.resample('YE').sum()
+            if len(div_ann) >= 3:
+                crescita_div = "In crescita 📈" if div_ann.iloc[-2] > div_ann.iloc[-3] else ("Stabile ➖" if div_ann.iloc[-2] == div_ann.iloc[-3] else "In calo 📉")
 
-        efficienza_costi = "N/D"
-        bilancio = azione.financials
-        if not bilancio.empty and {'Operating Income', 'Total Revenue'}.issubset(bilancio.index):
-            ricavi = bilancio.loc['Total Revenue'].dropna()
-            utile_op = bilancio.loc['Operating Income'].dropna()
-            if len(ricavi) >= 2 and len(utile_op) >= 2 and ricavi.iloc[0] != 0 and ricavi.iloc[1] != 0:
-                margine_att = utile_op.iloc[0] / ricavi.iloc[0]
-                margine_prec = utile_op.iloc[1] / ricavi.iloc[1]
-                diff = (margine_att - margine_prec) * 100
-                efficienza_costi = f"Migliorata (+{diff:.1f}% margine) ✅" if diff > 0 else f"Peggiorata ({diff:.1f}% margine) ⚠️"
+        eff_costi = "N/D"
+        bil = az.financials
+        if not bil.empty and {'Operating Income', 'Total Revenue'}.issubset(bil.index):
+            ric, op = bil.loc['Total Revenue'].dropna(), bil.loc['Operating Income'].dropna()
+            if len(ric) >= 2 and len(op) >= 2 and ric.iloc[0] != 0 and ric.iloc[1] != 0:
+                diff = ((op.iloc[0] / ric.iloc[0]) - (op.iloc[1] / ric.iloc[1])) * 100
+                eff_costi = f"Migliorata (+{diff:.1f}% margine) ✅" if diff > 0 else f"Peggiorata ({diff:.1f}% margine) ⚠️"
 
-        notizie_formattate = []
-        for n in (azione.news or [])[:4]:
-            contenuto = n.get('content', n)
-            titolo_orig = contenuto.get('title', '')
-            provider = contenuto.get('provider')
-            editore = provider.get('displayName', 'News') if isinstance(provider, dict) else contenuto.get('publisher', 'News')
-            canonical = contenuto.get('canonicalUrl')
-            link_orig = canonical.get('url', '') if isinstance(canonical, dict) else contenuto.get('link', '')
-            
-            if titolo_orig and link_orig:
-                titolo_it = traduci_in_italiano(titolo_orig)
-                link_it = f"https://google.com{quote(link_orig, safe='')}"
-                notizie_formattate.append({"titolo": titolo_it, "editore": editore, "link": link_it})
+        news_list = []
+        for n in (az.news or [])[:4]:
+            c = n.get('content', n)
+            tit = c.get('title', '')
+            prov = c.get('provider')
+            ed = prov.get('displayName', 'News') if isinstance(prov, dict) else c.get('publisher', 'News')
+            can = c.get('canonicalUrl')
+            lnk = can.get('url', '') if isinstance(can, dict) else c.get('link', '')
+            if tit and lnk:
+                news_list.append({"titolo": traduci(tit), "editore": ed, "link": f"https://google.com{quote(lnk, safe='')}"})
 
-        dati_completi = {
-            "ticker": ticker,
-            "nome": nome,
-            "prezzo": float(ultimo['Close']),
-            "rsi": float(ultimo['RSI']),
-            "sma50": float(ultimo['SMA 50']) if pd.notna(ultimo['SMA 50']) else None,
-            "sma200": float(ultimo['SMA 200']) if pd.notna(ultimo['SMA 200']) else None,
-            "macd_bull": bool(ultimo['MACD'] > ultimo['Signal']),
-            "pe": pe,
-            "div_yield": div_yield,
-            "crescita_div": crescita_div,
-            "crescita_ricavi": crescita_ricavi,
-            "efficienza_costi": efficienza_costi,
-            "storico_1d": storico_1d,
-            "storico_1m": storico_1m,
-            "storico_1y": storico_1y,
-            "notizie": notizie_formattate
+        dati = {
+            "ticker": ticker, "nome": info.get('shortName', ticker), "prezzo": float(ult['Close']),
+            "rsi": float(ult['RSI']), "sma50": float(ult['SMA 50']) if pd.notna(ult['SMA 50']) else None,
+            "sma200": float(ult['SMA 200']) if pd.notna(ult['SMA 200']) else None,
+            "macd_bull": bool(ult['MACD'] > ult['Signal']), "pe": pe, "div_yield": div_y,
+            "crescita_div": crescita_div, "crescita_ricavi": ricavi_gr, "efficienza_costi": eff_costi,
+            "storico_1d": s1d, "storico_1m": s1m, "storico_1y": s1y, "notizie": news_list
         }
-        dati_completi["lettura"] = genera_lettura_titolo(dati_completi)
-        return dati_completi
+        dati["lettura"] = genera_lettura_titolo(dati)
+        return dati
     except Exception:
         return None
 
-def mostra_scheda_titolo(dati, espandi=False):
-    rsi = dati['rsi']
-    if rsi > 70:
-        badge_rsi = f"🔴 IPERCOMPRATO ({rsi:.1f})"
-    elif rsi < 30:
-        badge_rsi = f"🟢 IPERVENDUTO ({rsi:.1f})"
-    else:
-        badge_rsi = f"⚪ Neutro ({rsi:.1f})"
-
-    with st.expander(f"**{dati['nome']}** ({dati['prezzo']:.2f}€) | {badge_rsi}", expanded=espandi):
+def mostra_scheda(d, espandi=False):
+    rsi = d['rsi']
+    badge = f"🔴 IPERCOMPRATO ({rsi:.1f})" if rsi > 70 else (f"🟢 IPERVENDUTO ({rsi:.1f})" if rsi < 30 else f"⚪ Neutro ({rsi:.1f})")
+    with st.expander(f"**{d['nome']}** ({d['prezzo']:.2f}€) | {badge}", expanded=espandi):
         st.markdown("#### 🧠 Lettura Automatica")
-        for spunto in dati['lettura']:
-            st.markdown(f"- {spunto}")
-
+        for s in d['lettura']:
+            st.markdown(f"- {s}")
         st.divider()
-
-        col1, col2 = st.columns(2)
-        with col1:
+        c1, c2 = st.columns(2)
+        with c1:
             st.metric("RSI (14 gg)", f"{rsi:.1f}")
-            st.metric("P/E Ratio", f"{dati['pe']:.1f}" if dati['pe'] else "N/D")
-            st.metric("Dividendo %", f"{dati['div_yield']*100:.2f}%" if dati['div_yield'] else "0%")
+            st.metric("P/E Ratio", f"{d['pe']:.1f}" if d['pe'] else "N/D")
+            st.metric("Dividendo %", f"{d['div_yield']*100:.2f}%" if d['div_yield'] else "0%")
+            st.metric("SMA 50 gg", f"{d['sma50']:.2f}€" if d['sma50'] else "N/D")
+        with c2:
+            st.metric("Trend MACD", "Rialzista 🟢" if d['macd_bull'] else "Ribassista 🔴")
+            st.metric("Crescita Ricavi", f"{d['crescita_ricavi']*100:.1f}%" if d['crescita_ricavi'] else "N/D")
+            st.write(f"**Dividendo:** {d['crescita_div']}")
+            st.metric("SMA 200 gg", f"{d['sma200']:.2f}€" if d['sma200'] else "N/D")
+        st.info(f"**Efficienza Costi:** {d['efficienza_costi']}")
+        st.markdown("#### 📈 Andamento Prezzo & Medie Mobili")
+        t1, t2, t3 = st.tabs(["Giornaliero (1G)", "Mensile (1M)", "Annuale (1A)"])
+        with t1:
+            st.line_chart(d['storico_1d'], height=200)
+        with t2:
+            st.line_chart(d['storico_1m'], height=200, color=["#29b5e8", "#ff9f36", "#ff2b2b"])
+        with t3:
+            st.line_chart(d['storico_1y'], height=200, color=["#29b5e8", "#ff9f36", "#ff2b2b"])
+        st.markdown("#### 📰 Ultime Notizie")
+        if d['notizie']:
+            for n in d['notizie']:
+                st.markdown(f"- [{n['titolo']}]({n['link']}) *({n['editore']})*")
+        else:
+            st.caption("Nessuna notizia recente.")
+
+def invia_email(dest, mitt, pwd, ogg, corpo):
+    msg = MIMEMultipart()
+    msg['From'], msg['To'], msg['Subject'] = mitt, dest, ogg
+    msg.attach(MIMEText(corpo, 'plain'))
+    with smtplib.SMTP('https://gmail.com', 587) as s:
+        s.starttls()
+        s.login(mitt, pwd)
+        s.send_message(msg)
+
+st.subheader("🔍 Cerca un'azione al volo")
+c_ric, c_btn = st.columns([3, 1])
+with c_ric:
+    ticker_man = st.text_input("Ticker", label_visibility="collapsed", placeholder="Es. ENEL.MI, SAP.DE...").upper().strip()
+with c_btn:
+    cerca = st.button("Analizza", use_container_width=True)
+
+if cerca and ticker_man:
+    with st.spinner(f"Analisi di {ticker_man}..."):
+        res = analizza_titolo(ticker_man)
