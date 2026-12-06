@@ -221,11 +221,7 @@ def carica_extra_titolo(ticker):
             crescita_ricavi_bil = ((ric.iloc[0] - ric.iloc[1]) / abs(ric.iloc[1])) * 100
         if ric is not None and op is not None and len(ric) >= 2 and len(op) >= 2 and ric.iloc[0] != 0 and ric.iloc[1] != 0:
             diff = ((op.iloc[0] / ric.iloc[0]) - (op.iloc[1] / ric.iloc[1])) * 100
-            eff_costi = (
-                f"Migliorata (+{diff:.1f}% margine) ✅"
-                if diff > 0
-                else f"Peggiorata ({diff:.1f}% margine) ⚠️"
-            )
+            eff_costi = f"Migliorata (+{diff:.1f}% margine) ✅" if diff > 0 else f"Peggiorata ({diff:.1f}% margine) ⚠️"
     except Exception:
         pass
 
@@ -300,10 +296,7 @@ def carica_extra_titolo(ticker):
                 motivi = []
                 if tot_investimenti >= delta_debt * 0.6:
                     if capex_prec > 0 and capex_att > capex_prec * 1.1:
-                        motivi.append(
-                            f"forte accelerazione degli investimenti industriali (**CapEx {formatta_euro_compatto(capex_att)}**, "
-                            f"+{((capex_att - capex_prec) / capex_prec * 100):.0f}% vs anno prec.)"
-                        )
+                        motivi.append(f"forte accelerazione degli investimenti industriali (**CapEx {formatta_euro_compatto(capex_att)}**, +{((capex_att - capex_prec) / capex_prec * 100):.0f}% vs anno prec.)")
                     elif capex_att > 0:
                         motivi.append(f"spese in conto capitale (**CapEx {formatta_euro_compatto(capex_att)}**)")
                     if acq_att > 0:
@@ -312,32 +305,203 @@ def carica_extra_titolo(ticker):
                         motivi.append(f"espansione del giro d'affari (**ricavi {crescita_ricavi_bil:+.1f}%**)")
 
                     patrimonio["stato"] = "success"
-                    patrimonio["spiegazione"] = (
-                        f"✅ **Aumento giustificato da investimenti produttivi:** Il debito è salito di "
-                        f"**{formatta_euro_compatto(delta_debt)}** ({delta_pct:+.1f}%), ma è ampiamente coperto da "
-                        f"**{formatta_euro_compatto(tot_investimenti)}** di investimenti reali ({', '.join(motivi)})."
-                    )
+                    patrimonio["spiegazione"] = f"✅ **Aumento giustificato da investimenti produttivi:** Il debito è salito di **{formatta_euro_compatto(delta_debt)}** ({delta_pct:+.1f}%), ma è ampiamente coperto da **{formatta_euro_compatto(tot_investimenti)}** di investimenti reali ({', '.join(motivi)})."
                 elif tot_investimenti > 0:
                     patrimonio["stato"] = "warning"
-                    patrimonio["spiegazione"] = (
-                        f"⚠️ **Aumento solo parzialmente coperto da investimenti:** Il debito è cresciuto di "
-                        f"**{formatta_euro_compatto(delta_debt)}** ({delta_pct:+.1f}%), a fronte di investimenti per "
-                        f"**{formatta_euro_compatto(tot_investimenti)}**. La parte restante è legata a fabbisogno di cassa "
-                        f"corrente o distribuzione dividendi ({formatta_euro_compatto(div_pagati)})."
-                    )
+                    patrimonio["spiegazione"] = f"⚠️ **Aumento solo parzialmente coperto da investimenti:** Il debito è cresciuto di **{formatta_euro_compatto(delta_debt)}** ({delta_pct:+.1f}%), a fronte di investimenti per **{formatta_euro_compatto(tot_investimenti)}**. La parte restante è legata a fabbisogno di cassa corrente o distribuzione dividendi ({formatta_euro_compatto(div_pagati)})."
                 else:
                     patrimonio["stato"] = "error"
-                    patrimonio["spiegazione"] = (
-                        f"🔴 **Aumento non legato a investimenti (CapEx):** Il debito è salito di "
-                        f"**{formatta_euro_compatto(delta_debt)}** ({delta_pct:+.1f}%) senza investimenti produttivi rilevanti "
-                        f"a bilancio (possibile rifinanziamento operativo o copertura dividendi)."
-                    )
+                    patrimonio["spiegazione"] = f"🔴 **Aumento non legato a investimenti (CapEx):** Il debito è salito di **{formatta_euro_compatto(delta_debt)}** ({delta_pct:+.1f}%) senza investimenti produttivi rilevanti a bilancio (possibile rifinanziamento operativo o copertura dividendi)."
             else:
                 patrimonio["stato"] = "success"
-                patrimonio["spiegazione"] = (
-                    f"🟢 **Indebitamento in riduzione ({delta_pct:.1f}%):** L'azienda ha ridotto il debito di "
-                    f"**{formatta_euro_compatto(abs(delta_debt))}** pur mantenendo investimenti per "
+                patrimonio["spiegazione"] = f"🟢 **Indebitamento in riduzione ({delta_pct:.1f}%):** L'azienda ha ridotto il debito di **{formatta_euro_compatto(abs(delta_debt))}** pur mantenendo investimenti per **{formatta_euro_compatto(tot_investimenti)}**."
+        elif debt_att is not None:
+            patrimonio["spiegazione"] = "ℹ️ Disponibile solo il dato dell'ultimo esercizio; confronto storico non calcolabile."
+    except Exception:
+        pass
 
+    news_list = []
+    try:
+        for n in (az.news or [])[:4]:
+            c = n.get("content", n)
+            tit = c.get("title", "")
+            prov = c.get("provider")
+            ed = prov.get("displayName", "News") if isinstance(prov, dict) else c.get("publisher", "News")
+            if tit:
+def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, usa_pausa=False):
+    try:
+        if usa_pausa:
+            time.sleep(0.15)
+
+        az = yf.Ticker(ticker)
+        s_full = storico_pre if storico_pre is not None else az.history(period="2y", auto_adjust=False)
+        if s_full is None or s_full.empty:
+            return None
+
+        if isinstance(s_full.columns, pd.MultiIndex):
+            s_full.columns = s_full.columns.get_level_values(0)
+
+        s_full = s_full.dropna(subset=["Close", "High", "Low"])
+        s_full = s_full[(s_full["Low"] > 0) & (s_full["High"] > 0)]
+        if len(s_full) < 26:
+            return None
+
+        s2y = calcola_tecnici(s_full.tail(504).copy())
+        ult = s2y.iloc[-1]
+        prezzo_att = float(ult["Close"])
+
+        s1d_raw = intraday_pre if intraday_pre is not None else az.history(period="1d", interval="15m")
+        if s1d_raw is not None and not s1d_raw.empty:
+            if isinstance(s1d_raw.columns, pd.MultiIndex):
+                s1d_raw.columns = s1d_raw.columns.get_level_values(0)
+            if {"Low", "High", "Close"}.issubset(s1d_raw.columns):
+                s1d_clean = s1d_raw.dropna(subset=["Close"])
+                min_1g = float(s1d_clean["Low"].min()) if not s1d_clean.empty else float(ult["Low"])
+                max_1g = float(s1d_clean["High"].max()) if not s1d_clean.empty else float(ult["High"])
+                s1d = s1d_clean[["Close"]].rename(columns={"Close": "Prezzo"})
+            else:
+                min_1g, max_1g = float(ult["Low"]), float(ult["High"])
+                s1d = s2y.tail(2)[["Close"]].rename(columns={"Close": "Prezzo"})
+        else:
+            min_1g, max_1g = float(ult["Low"]), float(ult["High"])
+            s1d = s2y.tail(2)[["Close"]].rename(columns={"Close": "Prezzo"})
+
+        ult_1m = s2y.tail(22)
+        min_1m, max_1m = float(ult_1m["Low"].min()), float(ult_1m["High"].max())
+
+        ult_1y = s2y.tail(252)
+        min_1y, max_1y = float(ult_1y["Low"].min()), float(ult_1y["High"].max())
+
+        s1y = ult_1y[["Close", "SMA 50", "SMA 200"]].rename(columns={"Close": "Prezzo"})
+        s1m = ult_1m[["Close", "SMA 50", "SMA 200"]].rename(columns={"Close": "Prezzo"})
+
+        try:
+            info = az.info or {}
+        except Exception:
+            info = {}
+
+        min_storico = float(info.get("allTimeLow") or s2y["Low"].min())
+        max_storico = float(info.get("allTimeHigh") or s2y["High"].max())
+
+        pe = info.get("trailingPE")
+        raw_div = info.get("dividendYield", 0) or 0
+        div_y = raw_div / 100 if raw_div > 0.25 else raw_div
+
+        target_analisti = info.get("targetMeanPrice")
+        upside = ((target_analisti - prezzo_att) / prezzo_att) * 100 if (target_analisti and prezzo_att > 0) else None
+        ricavi_gr = info.get("revenueGrowth")
+
+        ult_20 = s2y.tail(20)
+        ult_60 = s2y.tail(60)
+        s1_val, r1_val = float(ult_20["Low"].min()), float(ult_20["High"].max())
+        s2_val, r2_val = float(ult_60["Low"].min()), float(ult_60["High"].max())
+
+        atr_14 = float((s2y["High"] - s2y["Low"]).tail(14).mean())
+        macd_rialzista = bool(ult["MACD"] > ult["Signal"])
+        target_breve_val = (prezzo_att + atr_14 * 1.5) if macd_rialzista else (prezzo_att - atr_14 * 1.5)
+
+        sma20 = float(s2y["Close"].rolling(20).mean().iloc[-1])
+        trend_breve = "Rialzista 🟢" if prezzo_att > sma20 else "Ribassista 🔴"
+        sma50_val = float(ult["SMA 50"]) if pd.notna(ult["SMA 50"]) else sma20
+        trend_medio = "Rialzista 🟢" if prezzo_att > sma50_val else "Ribassista 🔴"
+
+        nome_az = info.get("shortName") or info.get("longName") or ticker
+
+        tb_dati = {
+            "s1": f"{s1_val:.2f}€",
+            "s2": f"{s2_val:.2f}€",
+            "r1": f"{r1_val:.2f}€",
+            "r2": f"{r2_val:.2f}€",
+            "target_tb": f"{target_breve_val:.2f}€",
+            "trend_breve": trend_breve,
+            "trend_medio": trend_medio,
+            "url": link_teleborsa_rapido(ticker, nome_az)
+        }
+
+        dati = {
+            "ticker": ticker,
+            "nome": nome_az,
+            "prezzo": prezzo_att,
+            "min_1g": min_1g,
+            "max_1g": max_1g,
+            "min_1m": min_1m,
+            "max_1m": max_1m,
+            "min_1y": min_1y,
+            "max_1y": max_1y,
+            "min_storico": min_storico,
+            "max_storico": max_storico,
+            "rsi": float(ult["RSI"]),
+            "sma50": float(ult["SMA 50"]) if pd.notna(ult["SMA 50"]) else None,
+            "sma200": float(ult["SMA 200"]) if pd.notna(ult["SMA 200"]) else None,
+            "macd_bull": macd_rialzista,
+            "pe": pe,
+            "div_yield": div_y,
+            "target_analisti": target_analisti,
+            "upside": upside,
+            "crescita_ricavi": ricavi_gr,
+            "tb": tb_dati,
+            "storico_1d": s1d,
+            "storico_1m": s1m,
+            "storico_1y": s1y
+        }
+        dati["lettura"] = genera_lettura_titolo(dati)
+        return dati
+    except Exception:
+        return None
+
+
+@st.cache_data(ttl=1800)
+def analizza_titolo(ticker):
+    return elabora_singolo_titolo(ticker, usa_pausa=False)
+
+
+def estrai_df_ticker(bulk_df, ticker):
+    if bulk_df is None or bulk_df.empty:
+        return None
+    if not isinstance(bulk_df.columns, pd.MultiIndex):
+        return bulk_df
+    if ticker in bulk_df.columns.get_level_values(0):
+        return bulk_df[ticker].dropna(how="all")
+    if ticker in bulk_df.columns.get_level_values(1):
+        return bulk_df.xs(ticker, level=1, axis=1).dropna(how="all")
+    return None
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def scansiona_lista_parallela(tickers):
+    tickers_unici = list(dict.fromkeys(tickers))
+    try:
+        bulk_2y = yf.download(tickers_unici, period="2y", group_by="ticker", auto_adjust=False, threads=True, progress=False)
+    except Exception:
+        bulk_2y = None
+
+    try:
+        bulk_1d = yf.download(tickers_unici, period="1d", interval="15m", group_by="ticker", threads=True, progress=False)
+    except Exception:
+        bulk_1d = None
+
+    risultati = list()
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        futures = {
+            executor.submit(
+                elabora_singolo_titolo,
+                tk,
+                estrai_df_ticker(bulk_2y, tk),
+                estrai_df_ticker(bulk_1d, tk),
+                True
+            ): tk for tk in tickers_unici
+        }
+        for future in as_completed(futures):
+            try:
+                res = future.result()
+                if res:
+                    risultati.append(res)
+            except Exception:
+                continue
+
+    ordine = {tk: i for i, tk in enumerate(tickers_unici)}
+    risultati.sort(key=lambda x: ordine.get(x["ticker"], 999))
+    return risultati
 def disegna_grafico(df):
     df_reset = df.reset_index()
     col_data = df_reset.columns[0]
@@ -458,8 +622,6 @@ def mostra_scheda(d, espandi=False):
             st.markdown("#### 📰 Ultime News")
             for n in news_list:
                 st.markdown(f"- [{n['titolo']}]({n['link']}) *({n['editore']})*")
-
-
 tab_indice, tab_singolo = st.tabs(["📋 Scansione Indice", "🔍 Singolo Titolo"])
 
 with tab_singolo:
@@ -499,7 +661,7 @@ with tab_indice:
         if not dati_lista:
             st.warning("Nessun dato recuperato. Riprova tra qualche secondo.")
         else:
-            filtrati = []
+            filtrati = list()
             for d in dati_lista:
                 if filtro_rsi == "Ipervenduto (< 30)" and d["rsi"] >= 30:
                     continue
@@ -548,3 +710,4 @@ with tab_indice:
 
             st.success(f"Trovati **{len(filtrati)}** titoli su {len(dati_lista)} analizzati ({nome_idx}).")
             for item in filtrati:
+                mostra_scheda(item, espandi=False)
