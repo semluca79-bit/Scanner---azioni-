@@ -29,34 +29,35 @@ INDICI = {
 INDICI["FTSE Italia All-Share"] = sorted(list(set(INDICI["FTSE MIB"] + INDICI["FTSE Italia Mid Cap"])))
 
 
-@st.cache_data(ttl=3600)
+@st.cache_data(ttl=86400)
 def ottieni_teleborsa(ticker, nome_azienda="", isin=None):
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     }
-    dominio_tb = "".join(["https://www.", "teleborsa", ".it"])
-    url_finale = None
+    simbolo = ticker.split(".")[0]
+    termine = nome_azienda if nome_azienda else simbolo
+    query_ricerca = f"site:teleborsa.it/azioni {termine}"
+    
+    try:
+        resp = requests.get(
+            "https://duckduckgo.com",
+            params={"q": query_ricerca},
+            headers=headers,
+            timeout=5
+        )
+        if resp.status_code == 200:
+            soup = BeautifulSoup(resp.text, "html.parser")
+            for a in soup.find_all("a", href=True):
+                href = a["href"]
+                match = re.search(r"(https?://www\.teleborsa\.it/azioni(?:-estero)?/[a-z0-9-]+-[a-z0-9]{12}-[a-zA-Z0-9=]+)", href)
+                if match:
+                    return match.group(1) + "/analisi?tab=2"
+    except Exception:
+        pass
 
-    if isin and isin != "-":
-        try:
-            resp = requests.get(dominio_tb + "/Search/Result?q=" + quote(str(isin)), headers=headers, timeout=5)
-            if resp.status_code == 200:
-                soup = BeautifulSoup(resp.text, "html.parser")
-                for a in soup.find_all("a", href=True):
-                    href = a["href"]
-                    if isin.lower() in href.lower() and ("/azioni/" in href or "/azioni-estero/" in href):
-                        base = href if href.startswith("http") else (dominio_tb + href)
-                        base = re.sub(r"/(analisi|grafico|profilo|intraday).*$", "", base)
-                        url_finale = base + "/analisi?tab=2"
-                        break
-        except Exception:
-            pass
+    # Fallback sicuro se il motore di ricerca blocca la richiesta dal server
+    return "https://google.com" + quote(f"site:teleborsa.it {termine} analisi")
 
-    if not url_finale:
-        query = quote(ticker.split(".")[0])
-        url_finale = dominio_tb + "/Search/Result?q=" + query
-
-    return url_finale
 
 
 def genera_lettura_titolo(d):
