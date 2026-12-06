@@ -29,34 +29,41 @@ INDICI = {
 INDICI["FTSE Italia All-Share"] = sorted(list(set(INDICI["FTSE MIB"] + INDICI["FTSE Italia Mid Cap"])))
 
 
-@st.cache_data(ttl=86401)
+@st.cache_data(ttl=86404)
 def ottieni_teleborsa(ticker, nome_azienda="", isin=None):
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "X-Requested-With": "XMLHttpRequest"
     }
-    simbolo = ticker.split(".")[0]
-    termine = nome_azienda if nome_azienda else simbolo
-    query_ricerca = f"site:teleborsa.it/azioni {termine}"
-    
+    simbolo = ticker.split(".")[0].strip()
+    termine = nome_azienda.strip() if nome_azienda else simbolo
+    dominio_tb = "".join(["https://www.", "teleborsa", ".it"])
+
+    # 1. Tentativo tramite API di ricerca rapida di Teleborsa
     try:
         resp = requests.get(
-            "https://duckduckgo.com",
-            params={"q": query_ricerca},
+            dominio_tb + "/Search/GetSearchResults",
+            params={"term": simbolo},
             headers=headers,
             timeout=5
         )
         if resp.status_code == 200:
-            soup = BeautifulSoup(resp.text, "html.parser")
-            for a in soup.find_all("a", href=True):
-                href = a["href"]
-                match = re.search(r"(https?://www\.teleborsa\.it/azioni(?:-estero)?/[a-z0-9-]+-[a-z0-9]{12}-[a-zA-Z0-9=]+)", href)
-                if match:
-                    return match.group(1) + "/analisi?tab=2"
+            risultati = resp.json()
+            for item in risultati:
+                url_item = item.get("Url") or item.get("url") or ""
+                if "/azioni/" in url_item.lower() or "/azioni-estero/" in url_item.lower():
+                    base = url_item if url_item.startswith("http") else (dominio_tb + url_item)
+                    base = re.sub(r"/(analisi|grafico|profilo|intraday).*$", "", base)
+                    return base + "/analisi?tab=2"
     except Exception:
         pass
 
-    # Fallback sicuro se il motore di ricerca blocca la richiesta dal server
-    return "https://google.com" + quote(f"site:teleborsa.it {termine} analisi")
+    # 2. Link diretto alla ricerca Google mirata sul sito Teleborsa (mai più 404)
+    base_google = "".join(["https://www.google", ".com/search?q="])
+    query_google = quote(f"site:teleborsa.it {termine} {simbolo} analisi")
+    return base_google + query_google
+
 
 
 
