@@ -204,7 +204,6 @@ def estrai_riga_bilancio(df, possibili_voci):
                 return serie
     return None
 
-
 @st.cache_data(ttl=3600)
 def carica_extra_titolo(ticker):
     az = yf.Ticker(ticker)
@@ -307,6 +306,59 @@ def carica_extra_titolo(ticker):
                     if acq_att > 0:
                         motivi.append(f"operazioni straordinarie/M&A (**{formatta_euro_compatto(acq_att)}**)")
                     if crescita_ricavi_bil is not None and crescita_ricavi_bil > 2:
+                        motivi.append(f"espansione del giro d'affari (**ricavi {crescita_ricavi_bil:+.1f}%**)")
+
+                    patrimonio["stato"] = "success"
+                    patrimonio["spiegazione"] = (
+                        f"✅ **Aumento giustificato da investimenti produttivi:** Il debito è salito di "
+                        f"**{formatta_euro_compatto(delta_debt)}** ({delta_pct:+.1f}%), ma è ampiamente coperto da "
+                        f"**{formatta_euro_compatto(tot_investimenti)}** di investimenti reali ({', '.join(motivi)})."
+                    )
+                elif tot_investimenti > 0:
+                    patrimonio["stato"] = "warning"
+                    patrimonio["spiegazione"] = (
+                        f"⚠️ **Aumento solo parzialmente coperto da investimenti:** Il debito è cresciuto di "
+                        f"**{formatta_euro_compatto(delta_debt)}** ({delta_pct:+.1f}%), a fronte di investimenti per "
+                        f"**{formatta_euro_compatto(tot_investimenti)}**. La parte restante è legata a fabbisogno di cassa "
+                        f"corrente o distribuzione dividendi ({formatta_euro_compatto(div_pagati)})."
+                    )
+                else:
+                    patrimonio["stato"] = "error"
+                    patrimonio["spiegazione"] = (
+                        f"🔴 **Aumento non legato a investimenti (CapEx):** Il debito è salito di "
+                        f"**{formatta_euro_compatto(delta_debt)}** ({delta_pct:+.1f}%) senza investimenti produttivi rilevanti "
+                        f"a bilancio (possibile rifinanziamento operativo o copertura dividendi)."
+                    )
+            else:
+                patrimonio["stato"] = "success"
+                patrimonio["spiegazione"] = (
+                    f"🟢 **Indebitamento in riduzione ({delta_pct:.1f}%):** L'azienda ha ridotto il debito di "
+                    f"**{formatta_euro_compatto(abs(delta_debt))}** pur mantenendo investimenti per "
+                    f"**{formatta_euro_compatto(tot_investimenti)}**."
+                )
+        elif debt_att is not None:
+            patrimonio["spiegazione"] = "ℹ️ Disponibile solo il dato dell'ultimo esercizio; confronto storico non calcolabile."
+    except Exception:
+        pass
+
+    news_list = []
+    try:
+        for n in (az.news or [])[:4]:
+            c = n.get("content", n)
+            tit = c.get("title", "")
+            prov = c.get("provider")
+            ed = prov.get("displayName", "News") if isinstance(prov, dict) else c.get("publisher", "News")
+            if tit:
+                news_list.append({
+                    "titolo": traduci(tit),
+                    "editore": ed,
+                    "link": f"https://google.com{quote(tit)}"
+                })
+    except Exception:
+        pass
+
+    return eff_costi, crescita_div, news_list, patrimonio
+
 
 @st.cache_data(ttl=1800)
 def analizza_titolo(ticker, storico_pre=None, intraday_pre=None):
