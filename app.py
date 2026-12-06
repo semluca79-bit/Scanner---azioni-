@@ -121,16 +121,32 @@ def traduci(testo):
 def analizza_titolo(ticker, storico_pre=None):
     try:
         az = yf.Ticker(ticker)
-        s_full = storico_pre if storico_pre is not None else az.history(period="max")
+        # auto_adjust=False evita prezzi negativi dovuti alla rettifica dei dividendi
+        s_full = storico_pre if storico_pre is not None else az.history(period="max", auto_adjust=False)
         if s_full is None or s_full.empty:
             return None
         s_full = s_full.dropna(subset=['Close', 'High', 'Low'])
         if len(s_full) < 26:
             return None
 
-        # Min e Max Storico
-        min_storico = float(s_full['Low'].min())
-        max_storico = float(s_full['High'].max())
+        # Filtra valori negativi o corrotti da split errati di Yahoo Finance
+        s_validi = s_full[(s_full['Low'] > 0) & (s_full['High'] > 0)]
+        if s_validi.empty:
+            s_validi = s_full
+
+        # Rimuove eventuali outlier estremi (es. errori di scala 1000x su vecchi dati)
+        mediana_prezzo = s_validi['Close'].median()
+        s_puliti = s_validi[
+            (s_validi['High'] < mediana_prezzo * 50) & 
+            (s_validi['Low'] > mediana_prezzo / 50)
+        ]
+        if s_puliti.empty:
+            s_puliti = s_validi
+
+        # Min e Max Storico puliti
+        min_storico = float(s_puliti['Low'].min())
+        max_storico = float(s_puliti['High'].max())
+
 
         # Indicatori tecnici sugli ultimi ~2 anni (504 sedute)
         s2y = calcola_tecnici(s_full.tail(504).copy())
