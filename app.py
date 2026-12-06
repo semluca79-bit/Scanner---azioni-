@@ -114,6 +114,17 @@ def ottieni_teleborsa(ticker, nome_azienda=""):
     return f"https://google.com{query_google}"
 
 
+def formatta_euro_compatto(val):
+    if val is None or pd.isna(val):
+        return "N/D"
+    abs_v = abs(val)
+    if abs_v >= 1e9:
+        return f"{val / 1e9:.2f} Mld €"
+    if abs_v >= 1e6:
+        return f"{val / 1e6:.1f} Mln €"
+    return f"{val:,.0f} €"
+
+
 def genera_lettura_titolo(d):
     spunti = []
     p = d["prezzo"]
@@ -183,22 +194,36 @@ def traduci(testo):
         return testo
 
 
+def estrai_riga_bilancio(df, possibili_voci):
+    if df is None or df.empty:
+        return None
+    for voce in possibili_voci:
+        if voce in df.index:
+            serie = df.loc[voce].dropna()
+            if not serie.empty:
+                return serie
+    return None
+
+
 @st.cache_data(ttl=3600)
 def carica_extra_titolo(ticker):
     az = yf.Ticker(ticker)
+
     eff_costi = "N/D"
+    crescita_ricavi_bil = None
     try:
         bil = az.financials
-        if bil is not None and not bil.empty and {"Operating Income", "Total Revenue"}.issubset(bil.index):
-            ric = bil.loc["Total Revenue"].dropna()
-            op = bil.loc["Operating Income"].dropna()
-            if len(ric) >= 2 and len(op) >= 2 and ric.iloc[0] != 0 and ric.iloc[1] != 0:
-                diff = ((op.iloc[0] / ric.iloc[0]) - (op.iloc[1] / ric.iloc[1])) * 100
-                eff_costi = (
-                    f"Migliorata (+{diff:.1f}% margine) ✅"
-                    if diff > 0
-                    else f"Peggiorata ({diff:.1f}% margine) ⚠️"
-                )
+        ric = estrai_riga_bilancio(bil, ["Total Revenue", "Operating Revenue"])
+        op = estrai_riga_bilancio(bil, ["Operating Income", "EBIT"])
+        if ric is not None and len(ric) >= 2 and ric.iloc[1] != 0:
+            crescita_ricavi_bil = ((ric.iloc[0] - ric.iloc[1]) / abs(ric.iloc[1])) * 100
+        if ric is not None and op is not None and len(ric) >= 2 and len(op) >= 2 and ric.iloc[0] != 0 and ric.iloc[1] != 0:
+            diff = ((op.iloc[0] / ric.iloc[0]) - (op.iloc[1] / ric.iloc[1])) * 100
+            eff_costi = (
+                f"Migliorata (+{diff:.1f}% margine) ✅"
+                if diff > 0
+                else f"Peggiorata ({diff:.1f}% margine) ⚠️"
+            )
     except Exception:
         pass
 
@@ -217,24 +242,71 @@ def carica_extra_titolo(ticker):
     except Exception:
         pass
 
-    news_list = []
+    patrimonio = {
+        "capitale": "N/D",
+        "debito_tot": "N/D",
+        "debito_netto": "N/D",
+        "debt_equity": "N/D",
+        "var_debito_str": "N/D",
+        "capex_str": "N/D",
+        "stato": "info",
+        "spiegazione": "Dati patrimoniali o di rendiconto finanziario non disponibili per questo titolo (tipico per banche/assicurazioni)."
+    }
+
     try:
-        for n in (az.news or [])[:4]:
-            c = n.get("content", n)
-            tit = c.get("title", "")
-            prov = c.get("provider")
-            ed = prov.get("displayName", "News") if isinstance(prov, dict) else c.get("publisher", "News")
-            if tit:
-                news_list.append({
-                    "titolo": traduci(tit),
-                    "editore": ed,
-                    "link": f"https://google.com{quote(tit)}"
-                })
-    except Exception:
-        pass
+        bs = az.balance_sheet
+        cf = az.cashflow
 
-    return eff_costi, crescita_div, news_list
+        s_equity = estrai_riga_bilancio(bs, ["Stockholders Equity", "Total Equity Gross Minority Interest", "Common Stock Equity"])
+        s_debt = estrai_riga_bilancio(bs, ["Total Debt"])
+        s_net_debt = estrai_riga_bilancio(bs, ["Net Debt"])
+        s_capex = estrai_riga_bilancio(cf, ["Capital Expenditure", "Purchase Of PPE"])
+        s_acq = estrai_riga_bilancio(cf, ["Net Business Purchase And Sale", "Purchase Of Business"])
+        s_div_paid = estrai_riga_bilancio(cf, ["Cash Dividends Paid", "Common Stock Dividend Paid"])
 
+        eq_att = float(s_equity.iloc[0]) if s_equity is not None else None
+        debt_att = float(s_debt.iloc[0]) if s_debt is not None else None
+        debt_prec = float(s_debt.iloc[1]) if (s_debt is not None and len(s_debt) >= 2) else None
+        net_debt_att = float(s_net_debt.iloc[0]) if s_net_debt is not None else None
+
+        patrimonio["capitale"] = formatta_euro_compatto(eq_att)
+        patrimonio["debito_tot"] = formatta_euro_compatto(debt_att)
+        patrimonio["debito_netto"] = formatta_euro_compatto(net_debt_att)
+
+        if eq_att and eq_att > 0 and debt_att is not None:
+            de_ratio = (debt_att / eq_att) * 100
+            patrimonio["debt_equity"] = f"{de_ratio:.1f}%"
+
+        capex_att = abs(float(s_capex.iloc[0])) if s_capex is not None else 0.0
+        capex_prec = abs(float(s_capex.iloc[1])) if (s_capex is not None and len(s_capex) >= 2) else 0.0
+        acq_att = abs(float(s_acq.iloc[0])) if (s_acq is not None and float(s_acq.iloc[0]) < 0) else 0.0
+        div_pagati = abs(float(s_div_paid.iloc[0])) if s_div_paid is not None else 0.0
+
+        tot_investimenti = capex_att + acq_att
+        if tot_investimenti > 0:
+            dettaglio_inv = f"CapEx: {formatta_euro_compatto(capex_att)}"
+            if acq_att > 0:
+                dettaglio_inv += f" + Acquisizioni: {formatta_euro_compatto(acq_att)}"
+            patrimonio["capex_str"] = dettaglio_inv
+
+        if debt_att is not None and debt_prec is not None and debt_prec > 0:
+            delta_debt = debt_att - debt_prec
+            delta_pct = (delta_debt / debt_prec) * 100
+            patrimonio["var_debito_str"] = f"{delta_pct:+.1f}% ({formatta_euro_compatto(delta_debt)})"
+
+            if delta_debt > 0:
+                motivi = []
+                if tot_investimenti >= delta_debt * 0.6:
+                    if capex_prec > 0 and capex_att > capex_prec * 1.1:
+                        motivi.append(
+                            f"forte accelerazione degli investimenti industriali (**CapEx {formatta_euro_compatto(capex_att)}**, "
+                            f"+{((capex_att - capex_prec) / capex_prec * 100):.0f}% vs anno prec.)"
+                        )
+                    elif capex_att > 0:
+                        motivi.append(f"spese in conto capitale (**CapEx {formatta_euro_compatto(capex_att)}**)")
+                    if acq_att > 0:
+                        motivi.append(f"operazioni straordinarie/M&A (**{formatta_euro_compatto(acq_att)}**)")
+                    if crescita_ricavi_bil is not None and crescita_ricavi_bil > 2:
 
 @st.cache_data(ttl=1800)
 def analizza_titolo(ticker, storico_pre=None, intraday_pre=None):
@@ -321,6 +393,69 @@ def analizza_titolo(ticker, storico_pre=None, intraday_pre=None):
             "min_1g": min_1g,
             "max_1g": max_1g,
             "min_1m": min_1m,
+            "max_1m": max_1m,
+            "min_1y": min_1y,
+            "max_1y": max_1y,
+            "min_storico": min_storico,
+            "max_storico": max_storico,
+            "rsi": float(ult["RSI"]),
+            "sma50": float(ult["SMA 50"]) if pd.notna(ult["SMA 50"]) else None,
+            "sma200": float(ult["SMA 200"]) if pd.notna(ult["SMA 200"]) else None,
+            "macd_bull": macd_rialzista,
+            "pe": pe,
+            "div_yield": div_y,
+            "target_analisti": target_analisti,
+            "upside": upside,
+            "crescita_ricavi": ricavi_gr,
+            "tb": tb_dati,
+            "storico_1d": s1d,
+            "storico_1m": s1m,
+            "storico_1y": s1y
+        }
+        dati["lettura"] = genera_lettura_titolo(dati)
+        return dati
+    except Exception:
+        return None
+
+
+def estrai_df_ticker(bulk_df, ticker, num_tickers):
+    if bulk_df is None or bulk_df.empty:
+        return None
+    if num_tickers == 1:
+        return bulk_df
+    if isinstance(bulk_df.columns, pd.MultiIndex):
+        if ticker in bulk_df.columns.get_level_values(0):
+            return bulk_df[ticker].dropna(how="all")
+        if ticker in bulk_df.columns.get_level_values(1):
+            return bulk_df.xs(ticker, level=1, axis=1).dropna(how="all")
+    return None
+
+
+@st.cache_data(ttl=1800)
+def scansiona_lista_parallela(tickers):
+    bulk_2y = yf.download(tickers, period="2y", group_by="ticker", auto_adjust=False, threads=True, progress=False)
+    bulk_1d = yf.download(tickers, period="1d", interval="15m", group_by="ticker", threads=True, progress=False)
+
+    n = len(tickers)
+    risultati = []
+
+    with ThreadPoolExecutor(max_workers=12) as executor:
+        futures = {
+            executor.submit(
+                analizza_titolo,
+                tk,
+                estrai_df_ticker(bulk_2y, tk, n),
+                estrai_df_ticker(bulk_1d, tk, n)
+            ): tk for tk in tickers
+        }
+        for future in as_completed(futures):
+            res = future.result()
+            if res:
+                risultati.append(res)
+
+    ordine = {tk: i for i, tk in enumerate(tickers)}
+    risultati.sort(key=lambda x: ordine.get(x["ticker"], 999))
+    return risultati
 def disegna_grafico(df):
     df_reset = df.reset_index()
     col_data = df_reset.columns[0]
@@ -386,7 +521,30 @@ def mostra_scheda(d, espandi=False):
         )
         st.divider()
 
-        eff_costi, crescita_div, news_list = carica_extra_titolo(d["ticker"])
+        eff_costi, crescita_div, news_list, patrimonio = carica_extra_titolo(d["ticker"])
+
+        st.markdown("#### 🏦 Capitale, Indebitamento & Investimenti")
+        p1, p2, p3 = st.columns(3)
+        with p1:
+            st.metric("Patrimonio Netto (Capitale)", patrimonio["capitale"])
+            st.metric("Rapporto Debito / Capitale", patrimonio["debt_equity"])
+        with p2:
+            st.metric("Debito Totale", patrimonio["debito_tot"])
+            st.metric("Variazione Debito (1A)", patrimonio["var_debito_str"])
+        with p3:
+            st.metric("Debito Netto (PFN)", patrimonio["debito_netto"])
+            st.metric("Investimenti Anno", patrimonio["capex_str"])
+
+        stato_box = patrimonio.get("stato", "info")
+        if stato_box == "success":
+            st.success(patrimonio["spiegazione"])
+        elif stato_box == "warning":
+            st.warning(patrimonio["spiegazione"])
+        elif stato_box == "error":
+            st.error(patrimonio["spiegazione"])
+        else:
+            st.info(patrimonio["spiegazione"])
+        st.divider()
 
         c1, c2 = st.columns(2)
         with c1:
@@ -545,6 +703,3 @@ if "risultati_scan" in st.session_state:
     elif ord_criterio == "Prezzo (€)":
         filtrati.sort(key=lambda x: x["prezzo"], reverse=desc)
 
-    st.success(f"Trovati **{len(filtrati)}** titoli su {len(ris)} analizzati.")
-    for item in filtrati:
-        mostra_scheda(item, espandi=False)
