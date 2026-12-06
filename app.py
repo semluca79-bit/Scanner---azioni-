@@ -121,32 +121,17 @@ def traduci(testo):
 def analizza_titolo(ticker, storico_pre=None):
     try:
         az = yf.Ticker(ticker)
-        # auto_adjust=False evita prezzi negativi dovuti alla rettifica dei dividendi
         s_full = storico_pre if storico_pre is not None else az.history(period="max", auto_adjust=False)
         if s_full is None or s_full.empty:
             return None
         s_full = s_full.dropna(subset=['Close', 'High', 'Low'])
+        s_full = s_full[(s_full['Low'] > 0) & (s_full['High'] > 0)]
         if len(s_full) < 26:
             return None
 
-        # Filtra valori negativi o corrotti da split errati di Yahoo Finance
-        s_validi = s_full[(s_full['Low'] > 0) & (s_full['High'] > 0)]
-        if s_validi.empty:
-            s_validi = s_full
-
-        # Rimuove eventuali outlier estremi (es. errori di scala 1000x su vecchi dati)
-        mediana_prezzo = s_validi['Close'].median()
-        s_puliti = s_validi[
-            (s_validi['High'] < mediana_prezzo * 50) & 
-            (s_validi['Low'] > mediana_prezzo / 50)
-        ]
-        if s_puliti.empty:
-            s_puliti = s_validi
-
-        # Min e Max Storico puliti
-        min_storico = float(s_puliti['Low'].min())
-        max_storico = float(s_puliti['High'].max())
-
+        # Min e Max Storico
+        min_storico = float(s_full['Low'].min())
+        max_storico = float(s_full['High'].max())
 
         # Indicatori tecnici sugli ultimi ~2 anni (504 sedute)
         s2y = calcola_tecnici(s_full.tail(504).copy())
@@ -176,7 +161,7 @@ def analizza_titolo(ticker, storico_pre=None):
         s1y = ult_1y[['Close', 'SMA 50', 'SMA 200']].rename(columns={'Close': 'Prezzo'})
         s1m = ult_1m[['Close', 'SMA 50', 'SMA 200']].rename(columns={'Close': 'Prezzo'})
 
-                try:
+        try:
             info = az.info or {}
         except Exception:
             info = {}
@@ -185,7 +170,6 @@ def analizza_titolo(ticker, storico_pre=None):
         raw_div = info.get('dividendYield', 0) or 0
         div_y = raw_div / 100 if raw_div > 0.25 else raw_div
 
-        # Calcolo dividendo dai dati storici già scaricati (non viene mai bloccato)
         if div_y == 0 and 'Dividends' in s_full.columns and prezzo_att > 0:
             s_div_1y = s_full['Dividends'].tail(252).sum()
             if s_div_1y > 0:
@@ -210,9 +194,6 @@ def analizza_titolo(ticker, storico_pre=None):
                 div_ann = divs_col.resample('YE').sum()
                 if len(div_ann) >= 3:
                     crescita_div = "In crescita 📈" if div_ann.iloc[-2] > div_ann.iloc[-3] else ("Stabile ➖" if div_ann.iloc[-2] == div_ann.iloc[-3] else "In calo 📉")
-
-
-     
 
         eff_costi = "N/D"
         bil = az.financials
@@ -286,6 +267,7 @@ def analizza_titolo(ticker, storico_pre=None):
         return dati
     except Exception:
         return None
+
 
 
 def disegna_grafico(df):
