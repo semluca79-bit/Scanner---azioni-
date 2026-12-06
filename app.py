@@ -329,8 +329,16 @@ def mostra_scheda(d, espandi=False):
         with t3:
             disegna_grafico(d['storico_1y'])
 
-        st.markdown("#### 📰 Ultime Notizie")
-        if d['notizie']:
+                st.markdown("#### 📰 Ultime Notizie")
+                if d['notizie']:
+                    for n in d['notizie']:
+                        st.markdown("- " + n['titolo'] + " (" + n['editore'] + ") - " + n['link'])
+                else:
+                    st.caption("Nessuna notizia recente.")
+
+
+def invia_email(dest, mitt, pwd, ogg, corpo):
+
 def invia_email(dest, mitt, pwd, ogg, corpo):
     msg = MIMEMultipart()
     msg['From'], msg['To'], msg['Subject'] = mitt, dest, ogg
