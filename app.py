@@ -176,21 +176,43 @@ def analizza_titolo(ticker, storico_pre=None):
         s1y = ult_1y[['Close', 'SMA 50', 'SMA 200']].rename(columns={'Close': 'Prezzo'})
         s1m = ult_1m[['Close', 'SMA 50', 'SMA 200']].rename(columns={'Close': 'Prezzo'})
 
-        info = az.info
+                try:
+            info = az.info or {}
+        except Exception:
+            info = {}
+
         pe = info.get('trailingPE')
         raw_div = info.get('dividendYield', 0) or 0
         div_y = raw_div / 100 if raw_div > 0.25 else raw_div
-        target_analisti = info.get('targetMeanPrice')
-        upside = ((target_analisti - prezzo_att) / prezzo_att) * 100 if (target_analisti and prezzo_att > 0) else None
 
+        # Calcolo dividendo dai dati storici già scaricati (non viene mai bloccato)
+        if div_y == 0 and 'Dividends' in s_full.columns and prezzo_att > 0:
+            s_div_1y = s_full['Dividends'].tail(252).sum()
+            if s_div_1y > 0:
+                div_y = float(s_div_1y / prezzo_att)
+
+        target_analisti = info.get('targetMeanPrice')
+        if not target_analisti:
+            try:
+                pt = az.analyst_price_targets
+                if isinstance(pt, dict):
+                    target_analisti = pt.get('mean')
+            except Exception:
+                pass
+
+        upside = ((target_analisti - prezzo_att) / prezzo_att) * 100 if (target_analisti and prezzo_att > 0) else None
         ricavi_gr = info.get('revenueGrowth')
 
         crescita_div = "N/D"
-        divs = az.dividends
-        if not divs.empty:
-            div_ann = divs.resample('YE').sum()
-            if len(div_ann) >= 3:
-                crescita_div = "In crescita 📈" if div_ann.iloc[-2] > div_ann.iloc[-3] else ("Stabile ➖" if div_ann.iloc[-2] == div_ann.iloc[-3] else "In calo 📉")
+        if 'Dividends' in s_full.columns:
+            divs_col = s_full['Dividends'][s_full['Dividends'] > 0]
+            if not divs_col.empty:
+                div_ann = divs_col.resample('YE').sum()
+                if len(div_ann) >= 3:
+                    crescita_div = "In crescita 📈" if div_ann.iloc[-2] > div_ann.iloc[-3] else ("Stabile ➖" if div_ann.iloc[-2] == div_ann.iloc[-3] else "In calo 📉")
+
+
+     
 
         eff_costi = "N/D"
         bil = az.financials
