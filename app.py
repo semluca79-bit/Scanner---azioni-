@@ -18,7 +18,7 @@ except ImportError:
 
 st.set_page_config(page_title="Scanner Azioni EU Pro", page_icon="📈", layout="centered")
 st.title("📈 Scanner Azioni Europee Pro")
-st.caption("Analisi Tecnica, Supporti & Resistenze, Target Price, Bilancio & News")
+st.caption("Analisi Tecnica, Supporti & Resistenze, Range Min/Max, Target Price, Bilancio & News")
 
 INDICI = {
     "I Miei Settori": ["ISP.MI", "UCG.MI", "BBVA.MC", "ALV.DE", "G.MI", "CS.PA", "ENEL.MI", "ENI.MI", "TTE.PA", "SAN.PA", "REC.MI", "ASML.AS"],
@@ -40,7 +40,6 @@ def ottieni_teleborsa(ticker, nome_azienda="", isin=None):
     termine = nome_azienda.strip() if nome_azienda else simbolo
     dominio_tb = "".join(["https://www.", "teleborsa", ".it"])
 
-    # 1. Tentativo tramite API di ricerca rapida di Teleborsa
     try:
         resp = requests.get(
             dominio_tb + "/Search/GetSearchResults",
@@ -59,12 +58,9 @@ def ottieni_teleborsa(ticker, nome_azienda="", isin=None):
     except Exception:
         pass
 
-    # 2. Link diretto alla ricerca Google mirata sul sito Teleborsa (mai più 404)
     base_google = "".join(["https://www.google", ".com/search?q="])
     query_google = quote(f"site:teleborsa.it {termine} {simbolo} analisi")
     return base_google + query_google
-
-
 
 
 def genera_lettura_titolo(d):
@@ -100,6 +96,8 @@ def genera_lettura_titolo(d):
     if div and div > 0.045:
         spunti.append(f"💰 **Alto Dividendo:** Rendimento cedolare interessante ({div*100:.2f}%).")
     return spunti if spunti else ["⚪ **Fase Laterale:** Nessun segnale tecnico estremo rilevato."]
+
+
 def calcola_tecnici(df):
     delta = df['Close'].diff()
     gain = delta.where(delta > 0, 0).rolling(14).mean()
@@ -119,22 +117,48 @@ def traduci(testo):
         return GoogleTranslator(source='auto', target='it').translate(testo)
     except Exception:
         return testo
-
-
 @st.cache_data(ttl=1800)
 def analizza_titolo(ticker, storico_pre=None):
     try:
         az = yf.Ticker(ticker)
-        s2y = storico_pre if storico_pre is not None else az.history(period="2y")
-        if s2y is None or s2y.empty or len(s2y) < 26:
+        s_full = storico_pre if storico_pre is not None else az.history(period="max")
+        if s_full is None or s_full.empty:
             return None
-        s2y = calcola_tecnici(s2y.copy())
+        s_full = s_full.dropna(subset=['Close', 'High', 'Low'])
+        if len(s_full) < 26:
+            return None
+
+        # Min e Max Storico
+        min_storico = float(s_full['Low'].min())
+        max_storico = float(s_full['High'].max())
+
+        # Indicatori tecnici sugli ultimi ~2 anni (504 sedute)
+        s2y = calcola_tecnici(s_full.tail(504).copy())
         ult = s2y.iloc[-1]
         prezzo_att = float(ult['Close'])
-        s1y = s2y.tail(252)[['Close', 'SMA 50', 'SMA 200']].rename(columns={'Close': 'Prezzo'})
-        s1m = s2y.tail(22)[['Close', 'SMA 50', 'SMA 200']].rename(columns={'Close': 'Prezzo'})
+
+        # Scarico intraday 1G (usato sia per grafico sia per Min/Max 1G live)
         s1d_raw = az.history(period="1d", interval="15m")
-        s1d = (s2y.tail(2) if s1d_raw.empty else s1d_raw)[['Close']].rename(columns={'Close': 'Prezzo'})
+        if not s1d_raw.empty and {'Low', 'High'}.issubset(s1d_raw.columns):
+            min_1g = float(s1d_raw['Low'].min())
+            max_1g = float(s1d_raw['High'].max())
+            s1d = s1d_raw[['Close']].rename(columns={'Close': 'Prezzo'})
+        else:
+            min_1g = float(ult['Low'])
+            max_1g = float(ult['High'])
+            s1d = s2y.tail(2)[['Close']].rename(columns={'Close': 'Prezzo'})
+
+        # Min e Max Mensile (22 sedute) e Annuale (252 sedute)
+        ult_1m = s2y.tail(22)
+        min_1m = float(ult_1m['Low'].min())
+        max_1m = float(ult_1m['High'].max())
+
+        ult_1y = s2y.tail(252)
+        min_1y = float(ult_1y['Low'].min())
+        max_1y = float(ult_1y['High'].max())
+
+        s1y = ult_1y[['Close', 'SMA 50', 'SMA 200']].rename(columns={'Close': 'Prezzo'})
+        s1m = ult_1m[['Close', 'SMA 50', 'SMA 200']].rename(columns={'Close': 'Prezzo'})
 
         info = az.info
         pe = info.get('trailingPE')
@@ -208,6 +232,10 @@ def analizza_titolo(ticker, storico_pre=None):
 
         dati = {
             "ticker": ticker, "nome": info.get('shortName', ticker), "prezzo": prezzo_att,
+            "min_1g": min_1g, "max_1g": max_1g,
+            "min_1m": min_1m, "max_1m": max_1m,
+            "min_1y": min_1y, "max_1y": max_1y,
+            "min_storico": min_storico, "max_storico": max_storico,
             "rsi": float(ult['RSI']), "sma50": float(ult['SMA 50']) if pd.notna(ult['SMA 50']) else None,
             "sma200": float(ult['SMA 200']) if pd.notna(ult['SMA 200']) else None,
             "macd_bull": macd_rialzista, "pe": pe, "div_yield": div_y,
@@ -248,6 +276,18 @@ def mostra_scheda(d, espandi=False):
             st.markdown(f"- {s}")
         if tb.get('url'):
             st.markdown(f"🔗 [Apri Commento dell'Esperto su Teleborsa]({tb['url']})")
+        st.divider()
+
+        st.markdown("#### 📏 Range Prezzo (Min / Max)")
+        m1, m2, m3, m4 = st.columns(4)
+        with m1:
+            st.metric("Max / Min 1G", f"{d['max_1g']:.2f}€", f"Min: {d['min_1g']:.2f}€", delta_color="off")
+        with m2:
+            st.metric("Max / Min 1M", f"{d['max_1m']:.2f}€", f"Min: {d['min_1m']:.2f}€", delta_color="off")
+        with m3:
+            st.metric("Max / Min 1A", f"{d['max_1y']:.2f}€", f"Min: {d['min_1y']:.2f}€", delta_color="off")
+        with m4:
+            st.metric("Max / Min Storico", f"{d['max_storico']:.2f}€", f"Min: {d['min_storico']:.2f}€", delta_color="off")
         st.divider()
 
         st.markdown("#### 🎯 Livelli Tecnici & Target Price")
@@ -291,10 +331,6 @@ def mostra_scheda(d, espandi=False):
 
         st.markdown("#### 📰 Ultime Notizie")
         if d['notizie']:
-            for n in d['notizie']:
-                st.markdown(f"- [{n['titolo']}]({n['link']}) *({n['editore']})*")
-        else:
-            st.caption("Nessuna notizia recente.")
 def invia_email(dest, mitt, pwd, ogg, corpo):
     msg = MIMEMultipart()
     msg['From'], msg['To'], msg['Subject'] = mitt, dest, ogg
@@ -307,7 +343,7 @@ def invia_email(dest, mitt, pwd, ogg, corpo):
 
 
 st.subheader("🔍 Cerca un'azione al volo")
-c_ric, c_btn = st.columns([3, 1])
+c_ric, c_btn = st.columns((3, 1))
 with c_ric:
     ticker_man = st.text_input("Ticker", label_visibility="collapsed", placeholder="Es. ENEL.MI, SAP.DE...").upper().strip()
 with c_btn:
@@ -355,9 +391,9 @@ with o2:
 
 if st.button("Avvia Scansione", type="primary", use_container_width=True):
     tks = INDICI[ind_scelto]
-    ris = []
-    with st.spinner("Scaricamento dati e calcolo livelli..."):
-        bulk = yf.download(tks, period="2y", group_by="ticker", progress=False)
+    ris = list()
+    with st.spinner("Scaricamento dati storici completi e calcolo livelli..."):
+        bulk = yf.download(tks, period="max", group_by="ticker", progress=False)
     bar = st.progress(0)
     for i, t in enumerate(tks):
         df_t = bulk[t].dropna(how='all') if len(tks) > 1 and t in bulk else None
@@ -417,6 +453,10 @@ if 'ris' in st.session_state:
                 "Ticker": r['ticker'],
                 "Azienda": r['nome'],
                 "Prezzo (€)": round(r['prezzo'], 2),
+                "Min/Max 1G": f"{r['min_1g']:.2f} - {r['max_1g']:.2f}",
+                "Min/Max 1M": f"{r['min_1m']:.2f} - {r['max_1m']:.2f}",
+                "Min/Max 1A": f"{r['min_1y']:.2f} - {r['max_1y']:.2f}",
+                "Min/Max Storico": f"{r['min_storico']:.2f} - {r['max_storico']:.2f}",
                 "Target 12M (€)": round(r['target_analisti'], 2) if r.get('target_analisti') else None,
                 "Potenziale %": round(r['upside'], 1) if r.get('upside') is not None else None,
                 "Div %": round(r['div_yield'] * 100, 2),
@@ -439,9 +479,9 @@ if 'ris' in st.session_state:
             if st.button("Invia Report"):
                 if dest and mitt and pwd:
                     testo = "\n".join([
-                        f"- {r['nome']}: {r['prezzo']:.2f}€ (Target 12M: {r['target_analisti']:.2f}€, {r['upside']:+.1f}%) | Div {r['div_yield']*100:.2f}% | RSI {r['rsi']:.1f} | S1:{r['tb'].get('s1')} R1:{r['tb'].get('r1')}"
+                        f"- {r['nome']}: {r['prezzo']:.2f}€ (1G: {r['min_1g']:.2f}-{r['max_1g']:.2f} | 1M: {r['min_1m']:.2f}-{r['max_1m']:.2f} | 1A: {r['min_1y']:.2f}-{r['max_1y']:.2f} | Max: {r['min_storico']:.2f}-{r['max_storico']:.2f}) | Target 12M: {r['target_analisti']:.2f}€ ({r['upside']:+.1f}%) | Div {r['div_yield']*100:.2f}% | RSI {r['rsi']:.1f} | S1:{r['tb'].get('s1')} R1:{r['tb'].get('r1')}"
                         if r.get('target_analisti') else
-                        f"- {r['nome']}: {r['prezzo']:.2f}€ | Div {r['div_yield']*100:.2f}% | RSI {r['rsi']:.1f} | S1:{r['tb'].get('s1')} R1:{r['tb'].get('r1')}"
+                        f"- {r['nome']}: {r['prezzo']:.2f}€ (1G: {r['min_1g']:.2f}-{r['max_1g']:.2f} | 1M: {r['min_1m']:.2f}-{r['max_1m']:.2f} | 1A: {r['min_1y']:.2f}-{r['max_1y']:.2f} | Max: {r['min_storico']:.2f}-{r['max_storico']:.2f}) | Div {r['div_yield']*100:.2f}% | RSI {r['rsi']:.1f} | S1:{r['tb'].get('s1')} R1:{r['tb'].get('r1')}"
                         for r in salvati
                     ])
                     try:
