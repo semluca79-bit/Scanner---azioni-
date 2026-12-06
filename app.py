@@ -29,7 +29,7 @@ INDICI = {
 INDICI["FTSE Italia All-Share"] = sorted(list(set(INDICI["FTSE MIB"] + INDICI["FTSE Italia Mid Cap"])))
 
 
-@st.cache_data(ttl=86400)
+@st.cache_data(ttl=86401)
 def ottieni_teleborsa(ticker, nome_azienda="", isin=None):
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
