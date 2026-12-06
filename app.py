@@ -1,8 +1,6 @@
 import re
-import smtplib
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from email.mime.multipart import MIMEMultipart
-from email.mime.text import MIMEText
 from urllib.parse import quote
 
 import altair as alt
@@ -79,6 +77,7 @@ INDICI["Tutte le Blue Chip EU (Unico)"] = sorted(list(set(
     INDICI["FTSE MIB (Italia)"] + INDICI["DAX 40 (Germania)"] + INDICI["CAC 40 (Francia)"] + INDICI["IBEX 35 (Spagna)"]
 )))
 
+
 @st.cache_resource
 def get_http_session():
     sessione = requests.Session()
@@ -90,10 +89,16 @@ def get_http_session():
     return sessione
 
 
+def link_teleborsa_rapido(ticker, nome_azienda=""):
+    simbolo = ticker.split(".")[0].strip()
+    termine = nome_azienda.strip() if nome_azienda else simbolo
+    query_google = quote(f"site:teleborsa.it {termine} {simbolo} analisi")
+    return f"https://google.com{query_google}"
+
+
 @st.cache_data(ttl=86400)
 def ottieni_teleborsa(ticker, nome_azienda=""):
     simbolo = ticker.split(".")[0].strip()
-    termine = nome_azienda.strip() if nome_azienda else simbolo
     dominio_tb = "https://teleborsa.it"
     try:
         resp = get_http_session().get(
@@ -110,8 +115,7 @@ def ottieni_teleborsa(ticker, nome_azienda=""):
                     return base + "/analisi?tab=2"
     except Exception:
         pass
-    query_google = quote(f"site:teleborsa.it {termine} {simbolo} analisi")
-    return f"https://google.com{query_google}"
+    return link_teleborsa_rapido(ticker, nome_azienda)
 
 
 def formatta_euro_compatto(val):
@@ -125,6 +129,14 @@ def formatta_euro_compatto(val):
     return f"{val:,.0f} €"
 
 
+@st.cache_data(ttl=86400)
+def traduci(testo):
+    if not TRADUTTORE_ATTIVO or not testo:
+        return testo
+    try:
+        return GoogleTranslator(source="auto", target="it").translate(testo)
+    except Exception:
+        return testo
 def genera_lettura_titolo(d):
     spunti = []
     p = d["prezzo"]
@@ -184,16 +196,6 @@ def calcola_tecnici(df):
     return df
 
 
-@st.cache_data(ttl=86400)
-def traduci(testo):
-    if not TRADUTTORE_ATTIVO or not testo:
-        return testo
-    try:
-        return GoogleTranslator(source="auto", target="it").translate(testo)
-    except Exception:
-        return testo
-
-
 def estrai_riga_bilancio(df, possibili_voci):
     if df is None or df.empty:
         return None
@@ -203,6 +205,7 @@ def estrai_riga_bilancio(df, possibili_voci):
             if not serie.empty:
                 return serie
     return None
+
 
 @st.cache_data(ttl=3600)
 def carica_extra_titolo(ticker):
@@ -334,180 +337,7 @@ def carica_extra_titolo(ticker):
                 patrimonio["spiegazione"] = (
                     f"🟢 **Indebitamento in riduzione ({delta_pct:.1f}%):** L'azienda ha ridotto il debito di "
                     f"**{formatta_euro_compatto(abs(delta_debt))}** pur mantenendo investimenti per "
-                    f"**{formatta_euro_compatto(tot_investimenti)}**."
-                )
-        elif debt_att is not None:
-            patrimonio["spiegazione"] = "ℹ️ Disponibile solo il dato dell'ultimo esercizio; confronto storico non calcolabile."
-    except Exception:
-        pass
 
-    news_list = []
-    try:
-        for n in (az.news or [])[:4]:
-            c = n.get("content", n)
-            tit = c.get("title", "")
-            prov = c.get("provider")
-            ed = prov.get("displayName", "News") if isinstance(prov, dict) else c.get("publisher", "News")
-            if tit:
-                news_list.append({
-                    "titolo": traduci(tit),
-                    "editore": ed,
-                    "link": f"https://google.com{quote(tit)}"
-                })
-    except Exception:
-        pass
-
-    return eff_costi, crescita_div, news_list, patrimonio
-
-
-@st.cache_data(ttl=1800)
-def analizza_titolo(ticker, storico_pre=None, intraday_pre=None):
-    try:
-        az = yf.Ticker(ticker)
-        s_full = storico_pre if storico_pre is not None else az.history(period="2y", auto_adjust=False)
-        if s_full is None or s_full.empty:
-            return None
-
-        s_full = s_full.dropna(subset=["Close", "High", "Low"])
-        s_full = s_full[(s_full["Low"] > 0) & (s_full["High"] > 0)]
-        if len(s_full) < 26:
-            return None
-
-        s2y = calcola_tecnici(s_full.tail(504).copy())
-        ult = s2y.iloc[-1]
-        prezzo_att = float(ult["Close"])
-
-        s1d_raw = intraday_pre if intraday_pre is not None else az.history(period="1d", interval="15m")
-        if s1d_raw is not None and not s1d_raw.empty and {"Low", "High"}.issubset(s1d_raw.columns):
-            s1d_clean = s1d_raw.dropna(subset=["Close"])
-            min_1g = float(s1d_clean["Low"].min()) if not s1d_clean.empty else float(ult["Low"])
-            max_1g = float(s1d_clean["High"].max()) if not s1d_clean.empty else float(ult["High"])
-            s1d = s1d_clean[["Close"]].rename(columns={"Close": "Prezzo"})
-        else:
-            min_1g = float(ult["Low"])
-            max_1g = float(ult["High"])
-            s1d = s2y.tail(2)[["Close"]].rename(columns={"Close": "Prezzo"})
-
-        ult_1m = s2y.tail(22)
-        min_1m, max_1m = float(ult_1m["Low"].min()), float(ult_1m["High"].max())
-
-        ult_1y = s2y.tail(252)
-        min_1y, max_1y = float(ult_1y["Low"].min()), float(ult_1y["High"].max())
-
-        s1y = ult_1y[["Close", "SMA 50", "SMA 200"]].rename(columns={"Close": "Prezzo"})
-        s1m = ult_1m[["Close", "SMA 50", "SMA 200"]].rename(columns={"Close": "Prezzo"})
-
-        try:
-            info = az.info or {}
-        except Exception:
-            info = {}
-
-        min_storico = float(info.get("allTimeLow") or s2y["Low"].min())
-        max_storico = float(info.get("allTimeHigh") or s2y["High"].max())
-
-        pe = info.get("trailingPE")
-        raw_div = info.get("dividendYield", 0) or 0
-        div_y = raw_div / 100 if raw_div > 0.25 else raw_div
-
-        target_analisti = info.get("targetMeanPrice")
-        upside = ((target_analisti - prezzo_att) / prezzo_att) * 100 if (target_analisti and prezzo_att > 0) else None
-        ricavi_gr = info.get("revenueGrowth")
-
-        ult_20 = s2y.tail(20)
-        ult_60 = s2y.tail(60)
-        s1_val, r1_val = float(ult_20["Low"].min()), float(ult_20["High"].max())
-        s2_val, r2_val = float(ult_60["Low"].min()), float(ult_60["High"].max())
-
-        atr_14 = float((s2y["High"] - s2y["Low"]).tail(14).mean())
-        macd_rialzista = bool(ult["MACD"] > ult["Signal"])
-        target_breve_val = (prezzo_att + atr_14 * 1.5) if macd_rialzista else (prezzo_att - atr_14 * 1.5)
-
-        sma20 = float(s2y["Close"].rolling(20).mean().iloc[-1])
-        trend_breve = "Rialzista 🟢" if prezzo_att > sma20 else "Ribassista 🔴"
-        sma50_val = float(ult["SMA 50"]) if pd.notna(ult["SMA 50"]) else sma20
-        trend_medio = "Rialzista 🟢" if prezzo_att > sma50_val else "Ribassista 🔴"
-
-        tb_dati = {
-            "s1": f"{s1_val:.2f}€",
-            "s2": f"{s2_val:.2f}€",
-            "r1": f"{r1_val:.2f}€",
-            "r2": f"{r2_val:.2f}€",
-            "target_tb": f"{target_breve_val:.2f}€",
-            "trend_breve": trend_breve,
-            "trend_medio": trend_medio,
-            "url": ottieni_teleborsa(ticker, info.get("shortName", ""))
-        }
-
-        dati = {
-            "ticker": ticker,
-            "nome": info.get("shortName", ticker),
-            "prezzo": prezzo_att,
-            "min_1g": min_1g,
-            "max_1g": max_1g,
-            "min_1m": min_1m,
-            "max_1m": max_1m,
-            "min_1y": min_1y,
-            "max_1y": max_1y,
-            "min_storico": min_storico,
-            "max_storico": max_storico,
-            "rsi": float(ult["RSI"]),
-            "sma50": float(ult["SMA 50"]) if pd.notna(ult["SMA 50"]) else None,
-            "sma200": float(ult["SMA 200"]) if pd.notna(ult["SMA 200"]) else None,
-            "macd_bull": macd_rialzista,
-            "pe": pe,
-            "div_yield": div_y,
-            "target_analisti": target_analisti,
-            "upside": upside,
-            "crescita_ricavi": ricavi_gr,
-            "tb": tb_dati,
-            "storico_1d": s1d,
-            "storico_1m": s1m,
-            "storico_1y": s1y
-        }
-        dati["lettura"] = genera_lettura_titolo(dati)
-        return dati
-    except Exception:
-        return None
-
-
-def estrai_df_ticker(bulk_df, ticker, num_tickers):
-    if bulk_df is None or bulk_df.empty:
-        return None
-    if num_tickers == 1:
-        return bulk_df
-    if isinstance(bulk_df.columns, pd.MultiIndex):
-        if ticker in bulk_df.columns.get_level_values(0):
-            return bulk_df[ticker].dropna(how="all")
-        if ticker in bulk_df.columns.get_level_values(1):
-            return bulk_df.xs(ticker, level=1, axis=1).dropna(how="all")
-    return None
-
-
-@st.cache_data(ttl=1800)
-def scansiona_lista_parallela(tickers):
-    bulk_2y = yf.download(tickers, period="2y", group_by="ticker", auto_adjust=False, threads=True, progress=False)
-    bulk_1d = yf.download(tickers, period="1d", interval="15m", group_by="ticker", threads=True, progress=False)
-
-    n = len(tickers)
-    risultati = []
-
-    with ThreadPoolExecutor(max_workers=12) as executor:
-        futures = {
-            executor.submit(
-                analizza_titolo,
-                tk,
-                estrai_df_ticker(bulk_2y, tk, n),
-                estrai_df_ticker(bulk_1d, tk, n)
-            ): tk for tk in tickers
-        }
-        for future in as_completed(futures):
-            res = future.result()
-            if res:
-                risultati.append(res)
-
-    ordine = {tk: i for i, tk in enumerate(tickers)}
-    risultati.sort(key=lambda x: ordine.get(x["ticker"], 999))
-    return risultati
 def disegna_grafico(df):
     df_reset = df.reset_index()
     col_data = df_reset.columns[0]
@@ -537,8 +367,10 @@ def mostra_scheda(d, espandi=False):
         st.markdown("#### 🧠 Lettura Automatica")
         for s in d["lettura"]:
             st.markdown(f"- {s}")
-        if tb.get("url"):
-            st.markdown(f"🔗 [Apri Commento dell'Esperto su Teleborsa]({tb['url']})")
+
+        url_tb = ottieni_teleborsa(d["ticker"], d["nome"]) if espandi else tb.get("url")
+        if url_tb:
+            st.markdown(f"🔗 [Apri Commento dell'Esperto su Teleborsa]({url_tb})")
         st.divider()
 
         st.markdown("#### 📏 Range Prezzo (Min / Max)")
@@ -575,19 +407,21 @@ def mostra_scheda(d, espandi=False):
 
         eff_costi, crescita_div, news_list, patrimonio = carica_extra_titolo(d["ticker"])
 
-        st.markdown("#### 🏦 Capitale, Indebitamento & Investimenti")
-        p1, p2, p3 = st.columns(3)
+        st.markdown("#### 🏦 Capitale, Debito & Investimenti")
+        p1, p2, p3, p4 = st.columns(4)
         with p1:
-            st.metric("Patrimonio Netto (Capitale)", patrimonio["capitale"])
-            st.metric("Rapporto Debito / Capitale", patrimonio["debt_equity"])
+            st.metric("Capitale (Equity)", patrimonio["capitale"])
         with p2:
             st.metric("Debito Totale", patrimonio["debito_tot"])
-            st.metric("Variazione Debito (1A)", patrimonio["var_debito_str"])
         with p3:
-            st.metric("Debito Netto (PFN)", patrimonio["debito_netto"])
-            st.metric("Investimenti Anno", patrimonio["capex_str"])
+            st.metric("Debito / Capitale", patrimonio["debt_equity"])
+        with p4:
+            st.metric("Var. Debito Annua", patrimonio["var_debito_str"])
 
-        stato_box = patrimonio.get("stato", "info")
+        if patrimonio["capex_str"] != "N/D":
+            st.caption(f"🏗️ **Investimenti ultimo bilancio:** {patrimonio['capex_str']}")
+
+        stato_box = patrimonio["stato"]
         if stato_box == "success":
             st.success(patrimonio["spiegazione"])
         elif stato_box == "warning":
@@ -598,160 +432,119 @@ def mostra_scheda(d, espandi=False):
             st.info(patrimonio["spiegazione"])
         st.divider()
 
-        c1, c2 = st.columns(2)
-        with c1:
-            st.metric("RSI (14 gg)", f"{rsi:.1f}")
-            st.metric("P/E Ratio", f"{d['pe']:.1f}" if d["pe"] else "N/D")
-            st.metric("Dividendo %", f"{d['div_yield'] * 100:.2f}%" if d["div_yield"] else "0%")
-            st.metric("SMA 50 gg", f"{d['sma50']:.2f}€" if d["sma50"] else "N/D")
-        with c2:
-            st.metric("Trend MACD", "Rialzista 🟢" if d["macd_bull"] else "Ribassista 🔴")
-            st.metric("Crescita Ricavi", f"{d['crescita_ricavi'] * 100:.1f}%" if d["crescita_ricavi"] else "N/D")
-            st.write(f"**Dividendo:** {crescita_div}")
-            st.metric("SMA 200 gg", f"{d['sma200']:.2f}€" if d["sma200"] else "N/D")
-        st.info(f"**Efficienza Costi:** {eff_costi}")
+        st.markdown("#### 📊 Fondamentali & Dividendi")
+        f1, f2, f3, f4 = st.columns(4)
+        with f1:
+            st.metric("P/E Ratio", f"{d['pe']:.1f}x" if d.get("pe") else "N/D")
+        with f2:
+            st.metric("Dividendo", f"{d['div_yield'] * 100:.2f}%" if d.get("div_yield") else "N/D")
+        with f3:
+            st.metric("Trend Dividendi", crescita_div)
+        with f4:
+            st.metric("Efficienza Costi", eff_costi)
+        st.divider()
 
-        st.markdown("#### 📈 Andamento Prezzo & Medie Mobili")
-        t1, t2, t3 = st.tabs(["Giornaliero (1G)", "Mensile (1M)", "Annuale (1A)"])
-        with t1:
-            disegna_grafico(d["storico_1d"])
-        with t2:
-            disegna_grafico(d["storico_1m"])
-        with t3:
+        st.markdown("#### 📈 Grafici Andamento")
+        tab1, tab2, tab3 = st.tabs(["1 Anno + Medie", "1 Mese", "Intraday 1G"])
+        with tab1:
             disegna_grafico(d["storico_1y"])
+        with tab2:
+            disegna_grafico(d["storico_1m"])
+        with tab3:
+            disegna_grafico(d["storico_1d"])
 
-        st.markdown("#### 📰 Ultime Notizie")
         if news_list:
+            st.divider()
+            st.markdown("#### 📰 Ultime News")
             for n in news_list:
-                st.markdown(f"- [{n['titolo']}]({n['link']}) ({n['editore']})")
+                st.markdown(f"- [{n['titolo']}]({n['link']}) *({n['editore']})*")
+
+
+tab_indice, tab_singolo = st.tabs(["📋 Scansione Indice", "🔍 Singolo Titolo"])
+
+with tab_singolo:
+    ticker_input = st.text_input("Inserisci il simbolo Yahoo Finance (es. ENEL.MI, SAN.MC, SAP.DE)", value="ISP.MI").strip().upper()
+    if st.button("Analizza Singolo Titolo", type="primary", use_container_width=True):
+        if ticker_input:
+            with st.spinner(f"Analisi in corso per {ticker_input}..."):
+                res_singolo = analizza_titolo(ticker_input)
+                if res_singolo:
+                    st.session_state["risultato_singolo"] = res_singolo
+                else:
+                    st.error(f"Nessun dato trovato per '{ticker_input}'. Verifica il suffisso di borsa (.MI, .MC, .DE, .PA).")
+
+    if "risultato_singolo" in st.session_state:
+        mostra_scheda(st.session_state["risultato_singolo"], espandi=True)
+
+with tab_indice:
+    indice_scelto = st.selectbox("Lista titoli", list(INDICI.keys()))
+    filtro_rsi = st.selectbox("Filtro RSI", ["Tutti", "Ipervenduto (< 30)", "Neutro (30 - 70)", "Ipercomprato (> 70)"])
+    filtro_trend = st.selectbox("Filtro Trend", ["Tutti", "Rialzista (Prezzo > SMA 50)", "Golden Cross (Prezzo > SMA 50 > SMA 200)", "Ribassista (Prezzo < SMA 50)"])
+    filtro_div = st.selectbox("Filtro Dividendo", ["Tutti", "> 2%", "> 4%", "> 6%"])
+    filtro_pot = st.selectbox("Filtro Potenziale (Target 12M)", ["Tutti", "Positivo (> 0%)", "> 10%", "> 20%"])
+    ordina_per = st.selectbox("Ordina risultati per", ["Nessuno (Ordine Lista)", "RSI", "Potenziale Target 12M (%)", "Dividendo (%)", "P/E Ratio", "Prezzo"])
+    direzione = st.selectbox("Direzione ordinamento", ["Crescente (Dal più basso)", "Decrescente (Dal più alto)"])
+
+    if st.button("Avvia Scansione", type="primary", use_container_width=True):
+        lista_tickers = INDICI[indice_scelto]
+        with st.spinner(f"Scansione di {len(lista_tickers)} titoli in {indice_scelto} in corso..."):
+            risultati_grezzi = scansiona_lista_parallela(lista_tickers)
+            st.session_state["risultati_scansione"] = risultati_grezzi
+            st.session_state["indice_scansionato"] = indice_scelto
+
+    if "risultati_scansione" in st.session_state:
+        dati_lista = st.session_state["risultati_scansione"]
+        nome_idx = st.session_state.get("indice_scansionato", "")
+
+        if not dati_lista:
+            st.warning("Nessun dato recuperato. Riprova tra qualche secondo.")
         else:
-            st.caption("Nessuna notizia recente.")
+            filtrati = []
+            for d in dati_lista:
+                if filtro_rsi == "Ipervenduto (< 30)" and d["rsi"] >= 30:
+                    continue
+                if filtro_rsi == "Neutro (30 - 70)" and not (30 <= d["rsi"] <= 70):
+                    continue
+                if filtro_rsi == "Ipercomprato (> 70)" and d["rsi"] <= 70:
+                    continue
 
+                s50, s200, p = d["sma50"], d["sma200"], d["prezzo"]
+                if filtro_trend == "Rialzista (Prezzo > SMA 50)" and (s50 is None or p <= s50):
+                    continue
+                if filtro_trend == "Golden Cross (Prezzo > SMA 50 > SMA 200)" and (s50 is None or s200 is None or not (p > s50 > s200)):
+                    continue
+                if filtro_trend == "Ribassista (Prezzo < SMA 50)" and (s50 is None or p >= s50):
+                    continue
 
-def invia_email(dest, mitt, pwd, ogg, corpo):
-    msg = MIMEMultipart()
-    msg["From"], msg["To"], msg["Subject"] = mitt, dest, ogg
-    msg.attach(MIMEText(corpo, "plain"))
-    with smtplib.SMTP("https://gmail.com", 587) as s:
-        s.starttls()
-        s.login(mitt, pwd)
-        s.send_message(msg)
+                div_pct = (d["div_yield"] or 0) * 100
+                if filtro_div == "> 2%" and div_pct <= 2:
+                    continue
+                if filtro_div == "> 4%" and div_pct <= 4:
+                    continue
+                if filtro_div == "> 6%" and div_pct <= 6:
+                    continue
 
+                up = d.get("upside")
+                if filtro_pot == "Positivo (> 0%)" and (up is None or up <= 0):
+                    continue
+                if filtro_pot == "> 10%" and (up is None or up <= 10):
+                    continue
+                if filtro_pot == "> 20%" and (up is None or up <= 20):
+                    continue
 
-# --- INTERFACCIA UTENTE ---
-st.subheader("🔍 Cerca un'azione al volo")
-c_ric, c_btn = st.columns((3, 1))
-with c_ric:
-    ticker_man = st.text_input(
-        "Ticker",
-        label_visibility="collapsed",
-        placeholder="Es. ENEL.MI, SAP.DE, Santander..."
-    ).strip()
-with c_btn:
-    cerca = st.button("Analizza", use_container_width=True)
+                filtrati.append(d)
 
-if cerca and ticker_man:
-    with st.spinner(f"Analisi rapida di {ticker_man}..."):
-        tk_upper = ticker_man.upper()
-        res = analizza_titolo(tk_upper) if ("." in tk_upper or len(tk_upper) <= 5) else None
-        if not res:
-            try:
-                ricerca_yf = yf.Search(ticker_man, max_results=3).quotes
-                for q in ricerca_yf:
-                    res = analizza_titolo(q["symbol"])
-                    if res:
-                        break
-            except Exception:
-                pass
-        if res:
-            mostra_scheda(res, espandi=True)
-        else:
-            st.error("Titolo non trovato. Prova con il ticker esatto (es. AMP.MI, SAN.MC).")
+            reverse_ord = direzione == "Decrescente (Dal più alto)"
+            if ordina_per == "RSI":
+                filtrati.sort(key=lambda x: x["rsi"], reverse=reverse_ord)
+            elif ordina_per == "Potenziale Target 12M (%)":
+                filtrati.sort(key=lambda x: x["upside"] if x["upside"] is not None else (-9999 if reverse_ord else 9999), reverse=reverse_ord)
+            elif ordina_per == "Dividendo (%)":
+                filtrati.sort(key=lambda x: x["div_yield"] or 0, reverse=reverse_ord)
+            elif ordina_per == "P/E Ratio":
+                filtrati.sort(key=lambda x: x["pe"] if (x["pe"] and x["pe"] > 0) else (999999 if not reverse_ord else -1), reverse=reverse_ord)
+            elif ordina_per == "Prezzo":
+                filtrati.sort(key=lambda x: x["prezzo"], reverse=reverse_ord)
 
-st.divider()
-st.subheader("📊 Scansione Indice / Portafoglio")
-ind_scelto = st.selectbox("Lista titoli", list(INDICI.keys()))
-
-f1, f2 = st.columns(2)
-with f1:
-    f_rsi = st.selectbox("Filtro RSI", ["Tutti", "Ipervenduti (< 30)", "Ipercomprati (> 70)"])
-with f2:
-    f_trend = st.selectbox("Filtro Trend", ["Tutti", "Golden Cross (P > SMA50 > SMA200)", "MACD Rialzista"])
-
-f3, f4 = st.columns(2)
-with f3:
-    f_div = st.selectbox("Filtro Dividendo", ["Tutti", "> 0% (Con dividendo)", "> 3%", "> 5%", "> 7%"])
-with f4:
-    f_pot = st.selectbox(
-        "Filtro Potenziale (Target 12M)",
-        [
-            "Tutti",
-            "Potenziale Rialzo (> 0%)",
-            "Forte Rialzo (> +15%)",
-            "Rialzo Estremo (> +30%)",
-            "Potenziale Ribasso (< 0%)"
-        ]
-    )
-
-o1, o2 = st.columns(2)
-with o1:
-    ord_criterio = st.selectbox(
-        "Ordina risultati per",
-        ["Nessuno (Ordine Lista)", "Potenziale Rialzo/Ribasso %", "Dividendo %", "RSI", "Prezzo (€)"]
-    )
-with o2:
-    ord_verso = st.selectbox("Direzione ordinamento", ["Decrescente (Dal più alto)", "Crescente (Dal più basso)"])
-
-if st.button("Avvia Scansione", type="primary", use_container_width=True):
-    tks = INDICI[ind_scelto]
-    with st.spinner(f"Scansione parallela di {len(tks)} titoli in corso..."):
-        st.session_state["risultati_scan"] = scansiona_lista_parallela(tks)
-
-if "risultati_scan" in st.session_state:
-    ris = st.session_state["risultati_scan"]
-    filtrati = []
-
-    for d in ris:
-        if f_rsi == "Ipervenduti (< 30)" and d["rsi"] >= 30:
-            continue
-        if f_rsi == "Ipercomprati (> 70)" and d["rsi"] <= 70:
-            continue
-        if f_trend == "Golden Cross (P > SMA50 > SMA200)" and not (
-            d["sma50"] and d["sma200"] and d["prezzo"] > d["sma50"] > d["sma200"]
-        ):
-            continue
-        if f_trend == "MACD Rialzista" and not d["macd_bull"]:
-            continue
-
-        div_pct = (d["div_yield"] or 0) * 100
-        if f_div == "> 0% (Con dividendo)" and div_pct <= 0:
-            continue
-        if f_div == "> 3%" and div_pct <= 3:
-            continue
-        if f_div == "> 5%" and div_pct <= 5:
-            continue
-        if f_div == "> 7%" and div_pct <= 7:
-            continue
-
-        up = d.get("upside")
-        if f_pot == "Potenziale Rialzo (> 0%)" and (up is None or up <= 0):
-            continue
-        if f_pot == "Forte Rialzo (> +15%)" and (up is None or up <= 15):
-            continue
-        if f_pot == "Rialzo Estremo (> +30%)" and (up is None or up <= 30):
-            continue
-        if f_pot == "Potenziale Ribasso (< 0%)" and (up is None or up >= 0):
-            continue
-
-        filtrati.append(d)
-
-    desc = ord_verso.startswith("Decrescente")
-    if ord_criterio == "Potenziale Rialzo/Ribasso %":
-        filtrati.sort(key=lambda x: x["upside"] if x["upside"] is not None else -9999, reverse=desc)
-    elif ord_criterio == "Dividendo %":
-        filtrati.sort(key=lambda x: x["div_yield"] or 0, reverse=desc)
-    elif ord_criterio == "RSI":
-        filtrati.sort(key=lambda x: x["rsi"], reverse=desc)
-    elif ord_criterio == "Prezzo (€)":
-        filtrati.sort(key=lambda x: x["prezzo"], reverse=desc)
-
+            st.success(f"Trovati **{len(filtrati)}** titoli su {len(dati_lista)} analizzati ({nome_idx}).")
+            for item in filtrati:
