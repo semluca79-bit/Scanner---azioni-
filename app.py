@@ -93,7 +93,7 @@ def link_teleborsa_rapido(ticker, nome_azienda=""):
     simbolo = ticker.split(".")[0].strip()
     termine = nome_azienda.strip() if nome_azienda else simbolo
     query_google = quote(f"site:teleborsa.it {termine} {simbolo} analisi")
-    return f"https://google.com{query_google}"
+    return f"https://www.google.com/search?q={query_google}"
 
 
 @st.cache_data(ttl=86400)
@@ -137,6 +137,8 @@ def traduci(testo):
         return GoogleTranslator(source="auto", target="it").translate(testo)
     except Exception:
         return testo
+
+
 def genera_lettura_titolo(d):
     spunti = []
     p = d["prezzo"]
@@ -320,9 +322,35 @@ def carica_extra_titolo(ticker):
     except Exception:
         pass
 
-    
-                
-            
+    news_list = []
+    try:
+        raw_news = az.news or []
+        for item in raw_news[:5]:
+            content = item.get("content") if isinstance(item, dict) and isinstance(item.get("content"), dict) else item
+            titolo = content.get("title") or item.get("title") or ""
+            link = (
+                (content.get("canonicalUrl") or {}).get("url")
+                or (content.get("clickThroughUrl") or {}).get("url")
+                or item.get("link")
+                or ""
+            )
+            editore = (
+                (content.get("provider") or {}).get("displayName")
+                or item.get("publisher")
+                or "Fonte"
+            )
+            if titolo and link:
+                news_list.append({
+                    "titolo": traduci(titolo),
+                    "link": link,
+                    "editore": editore
+                })
+    except Exception:
+        pass
+
+    return eff_costi, crescita_div, news_list, patrimonio
+
+
 def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, usa_pausa=False):
     try:
         if usa_pausa:
@@ -331,8 +359,7 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, usa_paus
         az = yf.Ticker(ticker)
         s_full = storico_pre if storico_pre is not None else az.history(period="2y", auto_adjust=False)
         if s_full is None or s_full.empty:
-            return None 
-
+            return None
 
         if isinstance(s_full.columns, pd.MultiIndex):
             s_full.columns = s_full.columns.get_level_values(0)
@@ -498,6 +525,8 @@ def scansiona_lista_parallela(tickers):
     ordine = {tk: i for i, tk in enumerate(tickers_unici)}
     risultati.sort(key=lambda x: ordine.get(x["ticker"], 999))
     return risultati
+
+
 def disegna_grafico(df):
     df_reset = df.reset_index()
     col_data = df_reset.columns[0]
@@ -618,6 +647,8 @@ def mostra_scheda(d, espandi=False):
             st.markdown("#### 📰 Ultime News")
             for n in news_list:
                 st.markdown(f"- [{n['titolo']}]({n['link']}) *({n['editore']})*")
+
+
 tab_indice, tab_singolo = st.tabs(["📋 Scansione Indice", "🔍 Singolo Titolo"])
 
 with tab_singolo:
