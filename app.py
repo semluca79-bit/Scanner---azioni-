@@ -230,15 +230,30 @@ def carica_extra_titolo(ticker):
     crescita_div = "N/D"
     try:
         divs = az.dividends
+        if divs is None or divs.empty:
+            actions = az.actions
+            if actions is not None and not actions.empty and "Dividends" in actions.columns:
+                divs = actions["Dividends"]
+
         if divs is not None and not divs.empty:
-            div_ann = divs[divs > 0].resample("YE").sum()
-            if len(div_ann) >= 3:
-                if div_ann.iloc[-2] > div_ann.iloc[-3]:
-                    crescita_div = "In crescita 📈"
-                elif div_ann.iloc[-2] == div_ann.iloc[-3]:
-                    crescita_div = "Stabile ➖"
-                else:
-                    crescita_div = "In calo 📉"
+            divs_pos = divs[divs > 0]
+            if not divs_pos.empty:
+                div_ann = divs_pos.groupby(divs_pos.index.year).sum()
+                anno_corrente = pd.Timestamp.now().year
+                if len(div_ann) >= 3 and div_ann.index[-1] == anno_corrente and div_ann.iloc[-1] < div_ann.iloc[-2]:
+                    div_ann = div_ann.iloc[:-1]
+
+                if len(div_ann) >= 2:
+                    ultimo, penultimo = float(div_ann.iloc[-1]), float(div_ann.iloc[-2])
+                    var_pct = ((ultimo - penultimo) / penultimo) * 100 if penultimo > 0 else 0
+                    if var_pct > 1.0:
+                        crescita_div = f"In crescita (+{var_pct:.1f}%) 📈"
+                    elif var_pct < -1.0:
+                        crescita_div = f"In calo ({var_pct:.1f}%) 📉"
+                    else:
+                        crescita_div = "Stabile ➖"
+                elif len(div_ann) == 1:
+                    crescita_div = "Primo anno cedola 🆕"
     except Exception:
         pass
 
@@ -406,9 +421,40 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, usa_paus
         min_storico = float(info.get("allTimeLow") or s2y["Low"].min())
         max_storico = float(info.get("allTimeHigh") or s2y["High"].max())
 
-        pe = info.get("trailingPE")
-        raw_div = info.get("dividendYield", 0) or 0
+        # Calcolo P/E Ratio con fallback su EPS e Market Cap / Utile Netto
+        pe = info.get("trailingPE") or info.get("forwardPE")
+        if not pe or pe <= 0:
+            eps = info.get("trailingEps") or info.get("forwardEps")
+            if eps and eps > 0 and prezzo_att > 0:
+                pe = prezzo_att / eps
+        if not pe or pe <= 0:
+            try:
+                mcap = info.get("marketCap") or getattr(az.fast_info, "market_cap", None)
+                net_inc_s = estrai_riga_bilancio(az.financials, ["Net Income", "Net Income Common Stockholders"])
+                if mcap and net_inc_s is not None and float(net_inc_s.iloc[0]) > 0:
+                    pe = float(mcap) / float(net_inc_s.iloc[0])
+            except Exception:
+                pass
+
+        # Calcolo Dividend Yield con fallback su trailingAnnualDividendYield e storico 365g
+        raw_div = info.get("dividendYield") or info.get("trailingAnnualDividendYield") or 0
         div_y = raw_div / 100 if raw_div > 0.25 else raw_div
+
+        if not div_y or div_y <= 0:
+            div_rate = info.get("dividendRate") or info.get("trailingAnnualDividendRate")
+            if div_rate and div_rate > 0 and prezzo_att > 0:
+                div_y = div_rate / prezzo_att
+
+        if (not div_y or div_y <= 0) and prezzo_att > 0:
+            try:
+                divs_hist = az.dividends
+                if divs_hist is not None and not divs_hist.empty:
+                    cutoff = divs_hist.index.max() - pd.Timedelta(days=365)
+                    somma_12m = float(divs_hist[divs_hist.index > cutoff].sum())
+                    if somma_12m > 0:
+                        div_y = somma_12m / prezzo_att
+            except Exception:
+                pass
 
         target_analisti = info.get("targetMeanPrice")
         upside = ((target_analisti - prezzo_att) / prezzo_att) * 100 if (target_analisti and prezzo_att > 0) else None
