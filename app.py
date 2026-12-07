@@ -320,13 +320,7 @@ def carica_extra_titolo(ticker):
     except Exception:
         pass
 
-    news_list = []
-
-        for n in (az.news or [])[:4]:
-            c = n.get("content", n)
-            tit = c.get("title", "")
-            prov = c.get("provider")
-            ed = prov.get("displayName", "News") if isinstance(prov, dict) else c.get("publisher", "News")
+    
                 
             
 def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, usa_pausa=False):
