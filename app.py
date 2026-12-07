@@ -321,7 +321,7 @@ def carica_extra_titolo(ticker):
         pass
 
     news_list = []
-    try:
+
         for n in (az.news or [])[:4]:
             c = n.get("content", n)
             tit = c.get("title", "")
