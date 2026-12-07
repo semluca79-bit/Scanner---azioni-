@@ -327,9 +327,10 @@ def carica_extra_titolo(ticker):
             tit = c.get("title", "")
             prov = c.get("provider")
             ed = prov.get("displayName", "News") if isinstance(prov, dict) else c.get("publisher", "News")
-        if tit: 
+                if tit: 
             pass    
-
+    except Exception as e:
+        pass
             
 def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, usa_pausa=False):
     try:
@@ -339,7 +340,8 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, usa_paus
         az = yf.Ticker(ticker)
         s_full = storico_pre if storico_pre is not None else az.history(period="2y", auto_adjust=False)
         if s_full is None or s_full.empty:
-            return None
+            return None 
+
 
         if isinstance(s_full.columns, pd.MultiIndex):
             s_full.columns = s_full.columns.get_level_values(0)
