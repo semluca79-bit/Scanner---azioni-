@@ -148,13 +148,13 @@ def calcola_valutazione_finanziaria(pe, upside, debt_to_equity_pct=None, revenue
         segnali_validi += 1
         if upside >= 20:
             score += 2
-            fattori.append(f"upside analisti elevato ({upside:+.1f}%)")
+            fattori.append(f"upside target elevato ({upside:+.1f}%)")
         elif upside >= 10:
             score += 1
-            fattori.append(f"upside analisti positivo ({upside:+.1f}%)")
+            fattori.append(f"upside target positivo ({upside:+.1f}%)")
         elif upside <= -15:
             score -= 2
-            fattori.append(f"prezzo sopra target analisti ({upside:+.1f}%)")
+            fattori.append(f"prezzo sopra target ({upside:+.1f}%)")
         elif upside < 0:
             score -= 1
             fattori.append(f"leggero scarto negativo vs target ({upside:+.1f}%)")
@@ -220,7 +220,8 @@ def genera_lettura_titolo(d):
     if tb.get("trend_breve") != "N/D" or tb.get("trend_medio") != "N/D":
         spunti.append(f"📡 **Quadro Tecnico:** Breve *{tb.get('trend_breve')}* | Medio *{tb.get('trend_medio')}*.")
     if d.get("upside") is not None:
-        spunti.append(f"🎯 **Target Analisti (12M):** {d['target_analisti']:.2f}€ ({d['upside']:+.1f}% rispetto al prezzo attuale).")
+        tipo_t = "Target Stimato (12M)" if d.get("target_stimato") else "Target Analisti (12M)"
+        spunti.append(f"🎯 **{tipo_t}:** {d['target_analisti']:.2f}€ ({d['upside']:+.1f}% rispetto al prezzo attuale).")
 
     if rsi < 30 and macd:
         spunti.append("🟢 **Possibile Rimbalzo:** Ipervenduto con MACD in girata rialzista.")
@@ -521,7 +522,29 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, usa_paus
             except Exception:
                 pass
 
-        target_analisti = info.get("targetMeanPrice")
+        # Target Analisti 12M con fallback a 3 livelli
+        target_analisti = info.get("targetMeanPrice") or info.get("targetMedianPrice")
+
+        if not target_analisti:
+            try:
+                apt = az.analyst_price_targets
+                if isinstance(apt, dict):
+                    target_analisti = apt.get("mean") or apt.get("median")
+                elif apt is not None and not apt.empty:
+                    if "mean" in apt:
+                        target_analisti = float(apt["mean"])
+                    elif "median" in apt:
+                        target_analisti = float(apt["median"])
+            except Exception:
+                pass
+
+        target_stimato = False
+        if not target_analisti:
+            f_eps = info.get("forwardEps")
+            if f_eps and f_eps > 0 and pe and 4 <= pe <= 35:
+                target_analisti = float(f_eps) * float(pe)
+                target_stimato = True
+
         upside = ((target_analisti - prezzo_att) / prezzo_att) * 100 if (target_analisti and prezzo_att > 0) else None
         ricavi_gr = info.get("revenueGrowth")
         de_ratio_info = info.get("debtToEquity")
@@ -580,6 +603,7 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, usa_paus
             "pe": pe,
             "div_yield": div_y,
             "target_analisti": target_analisti,
+            "target_stimato": target_stimato,
             "upside": upside,
             "crescita_ricavi": ricavi_gr,
             "val_stato": val_stato,
@@ -747,9 +771,10 @@ def mostra_scheda(d, espandi=False):
             st.metric("Resistenza 2 (Medio)", tb.get("r2", "N/D"))
         with l3:
             st.metric("Target Tecnico Breve", tb.get("target_tb", "N/D"))
+            label_12m = "Target Stimato 12M" if d.get("target_stimato") else "Target Analisti 12M"
             val_12m = f"{d['target_analisti']:.2f}€" if d.get("target_analisti") else "N/D"
             delta_12m = f"{d['upside']:+.1f}%" if d.get("upside") is not None else None
-            st.metric("Target Analisti 12M", val_12m, delta=delta_12m)
+            st.metric(label_12m, val_12m, delta=delta_12m)
 
         st.caption(
             f"**Trend Tecnico:** Breve periodo (20g): {tb.get('trend_breve', 'N/D')} | "
