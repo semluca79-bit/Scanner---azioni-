@@ -1,3 +1,5 @@
+import json
+import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -15,11 +17,14 @@ try:
 except ImportError:
     TRADUTTORE_ATTIVO = False
 
+STORICO_FILE = "storico_scansioni.jsonl"
+
 st.set_page_config(page_title="Scanner Azioni EU Pro", page_icon="📈", layout="centered")
 st.title("📈 Scanner Azioni Europee Pro")
-st.caption("Analisi Tecnica, Supporti & Resistenze, Range Min/Max, Target Price, Bilancio & News")
+st.caption("Analisi Tecnica, Supporti & Resistenze, Range Min/Max, Target Price, Bilancio, News, Confronto & Storico")
 
 INDICI = {
+    "Watchlist Personalizzata": [],
     "I Miei Settori": [
         "ISP.MI", "UCG.MI", "BBVA.MC", "ALV.DE", "G.MI", "CS.PA",
         "ENEL.MI", "ENI.MI", "TTE.PA", "SAN.PA", "REC.MI", "ASML.AS"
@@ -87,6 +92,88 @@ def get_http_session():
         "X-Requested-With": "XMLHttpRequest"
     })
     return sessione
+
+
+def salva_scansione_locale(nome_indice, timestamp_str, risultati):
+    if not risultati:
+        return
+    record = {
+        "timestamp": timestamp_str,
+        "indice": nome_indice,
+        "titoli": [
+            {
+                "ticker": d["ticker"],
+                "nome": d["nome"],
+                "prezzo": round(float(d["prezzo"]), 4),
+                "val_stato": d.get("val_stato", "N/D"),
+                "val_score": int(d.get("val_score", 0)),
+                "rsi": round(float(d["rsi"]), 2),
+                "pe": round(float(d["pe"]), 2) if d.get("pe") else None,
+                "div_pct": round(float((d["div_yield"] or 0) * 100), 2),
+                "upside": round(float(d["upside"]), 2) if d.get("upside") is not None else None,
+                "target_12m": round(float(d["target_analisti"]), 2) if d.get("target_analisti") else None,
+            }
+            for d in risultati
+        ]
+    }
+    try:
+        with open(STORICO_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def carica_storico_locale():
+    if not os.path.exists(STORICO_FILE):
+        return []
+    sessioni = []
+    try:
+        with open(STORICO_FILE, "r", encoding="utf-8") as f:
+            for idx, riga in enumerate(f, start=1):
+                riga = riga.strip()
+                if not riga:
+                    continue
+                try:
+                    obj = json.loads(riga)
+                    if isinstance(obj, dict) and obj.get("titoli"):
+                        obj["_id"] = f"{obj.get('timestamp', 'N/D')} | {obj.get('indice', 'N/D')} (#{idx})"
+                        sessioni.append(obj)
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    return sessioni
+
+
+def cancella_storico_locale():
+    try:
+        if os.path.exists(STORICO_FILE):
+            os.remove(STORICO_FILE)
+    except Exception:
+        pass
+
+
+def parse_watchlist_e_carico(testo_watchlist, testo_carico):
+    tickers = []
+    if testo_watchlist:
+        for grezzo in re.split(r"[,\s;\n]+", testo_watchlist.strip().upper()):
+            tk = grezzo.strip()
+            if tk and tk not in tickers:
+                tickers.append(tk)
+
+    prezzi_carico = {}
+    if testo_carico:
+        for parte in re.split(r"[,\n;]+", testo_carico.strip().upper()):
+            if ":" in parte:
+                tk, val_str = parte.split(":", 1)
+                tk = tk.strip()
+                try:
+                    val = float(val_str.strip().replace(",", "."))
+                    if tk and val > 0:
+                        prezzi_carico[tk] = val
+                except ValueError:
+                    continue
+    return tickers, prezzi_carico
 
 
 def link_teleborsa_rapido(ticker, nome_azienda=""):
@@ -275,6 +362,20 @@ def estrai_riga_bilancio(df, possibili_voci):
             if not serie.empty:
                 return serie
     return None
+
+
+def leggi_info_con_retry(az, tentativi=2):
+    info = {}
+    for i in range(tentativi):
+        try:
+            res = az.info
+            if isinstance(res, dict) and len(res) > 3:
+                return res
+        except Exception:
+            pass
+        if i < tentativi - 1:
+            time.sleep(0.35 * (i + 1))
+    return info
 
 
 @st.cache_data(ttl=3600)
@@ -481,10 +582,7 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, usa_paus
         s1y = ult_1y[["Close", "SMA 50", "SMA 200"]].rename(columns={"Close": "Prezzo"})
         s1m = ult_1m[["Close", "SMA 50", "SMA 200"]].rename(columns={"Close": "Prezzo"})
 
-        try:
-            info = az.info or {}
-        except Exception:
-            info = {}
+        info = leggi_info_con_retry(az, tentativi=2)
 
         min_storico = float(info.get("allTimeLow") or s2y["Low"].min())
         max_storico = float(info.get("allTimeHigh") or s2y["High"].max())
@@ -522,7 +620,6 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, usa_paus
             except Exception:
                 pass
 
-        # Target Analisti 12M con fallback a 3 livelli
         target_analisti = info.get("targetMeanPrice") or info.get("targetMedianPrice")
 
         if not target_analisti:
@@ -606,6 +703,7 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, usa_paus
             "target_stimato": target_stimato,
             "upside": upside,
             "crescita_ricavi": ricavi_gr,
+            "de_pct": de_pct,
             "val_stato": val_stato,
             "val_score": val_score,
             "val_motivo": val_motivo,
@@ -638,7 +736,7 @@ def estrai_df_ticker(bulk_df, ticker):
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
-def scansiona_lista_parallela(tickers):
+def scarica_dati_bulk(tickers):
     tickers_unici = list(dict.fromkeys(tickers))
     try:
         bulk_2y = yf.download(tickers_unici, period="2y", group_by="ticker", auto_adjust=False, threads=True, progress=False)
@@ -650,7 +748,22 @@ def scansiona_lista_parallela(tickers):
     except Exception:
         bulk_1d = None
 
-    risultati = list()
+    return bulk_2y, bulk_1d
+
+
+def scansiona_con_progresso(tickers):
+    tickers_unici = list(dict.fromkeys(tickers))
+    totale = len(tickers_unici)
+    if totale == 0:
+        return []
+
+    stato_box = st.empty()
+    barra = st.progress(0, text=f"Scaricamento storico per {totale} titoli...")
+    bulk_2y, bulk_1d = scarica_dati_bulk(tickers_unici)
+
+    risultati = []
+    completati = 0
+
     with ThreadPoolExecutor(max_workers=4) as executor:
         futures = {
             executor.submit(
@@ -662,12 +775,19 @@ def scansiona_lista_parallela(tickers):
             ): tk for tk in tickers_unici
         }
         for future in as_completed(futures):
+            tk = futures[future]
+            completati += 1
+            pct = min(completati / totale, 1.0)
+            barra.progress(pct, text=f"Analisi fondamentali & tecnici: {completati}/{totale} ({tk})")
             try:
                 res = future.result()
                 if res:
                     risultati.append(res)
             except Exception:
                 continue
+
+    barra.empty()
+    stato_box.empty()
 
     ordine = {tk: i for i, tk in enumerate(tickers_unici)}
     risultati.sort(key=lambda x: ordine.get(x["ticker"], 999))
@@ -728,18 +848,69 @@ def mostra_riepilogo_valutazioni(dati_lista):
                 st.caption("Nessun titolo classificato come sopravvalutato.")
 
 
-def mostra_scheda(d, espandi=False):
+def mostra_tabella_e_export(filtrati, prezzi_carico=None, nome_idx=""):
+    if not filtrati:
+        return
+    prezzi_carico = prezzi_carico or {}
+    righe = []
+    for d in filtrati:
+        tk = d["ticker"]
+        p_carico = prezzi_carico.get(tk)
+        pnl_pct = ((d["prezzo"] - p_carico) / p_carico) * 100 if p_carico else None
+        righe.append({
+            "Ticker": tk,
+            "Azienda": d["nome"],
+            "Prezzo (€)": round(d["prezzo"], 2),
+            "Carico (€)": round(p_carico, 2) if p_carico else None,
+            "P&L (%)": round(pnl_pct, 1) if pnl_pct is not None else None,
+            "Valutazione": d.get("val_stato", "N/D"),
+            "Score": d.get("val_score", 0),
+            "RSI": round(d["rsi"], 1),
+            "P/E": round(d["pe"], 1) if d.get("pe") else None,
+            "Dividendo (%)": round((d["div_yield"] or 0) * 100, 2),
+            "Target 12M (%)": round(d["upside"], 1) if d.get("upside") is not None else None,
+        })
+
+    df_tab = pd.DataFrame(righe)
+    if not prezzi_carico:
+        df_tab = df_tab.drop(columns=["Carico (€)", "P&L (%)"])
+
+    st.markdown("### 📋 Tabella Riepilogativa")
+    st.dataframe(df_tab, use_container_width=True, hide_index=True)
+
+    csv_bytes = df_tab.to_csv(index=False).encode("utf-8")
+    nome_file = re.sub(r"[^a-zA-Z0-9_-]+", "_", nome_idx or "scansione").strip("_").lower()
+    st.download_button(
+        label="⬇️ Scarica Tabella CSV",
+        data=csv_bytes,
+        file_name=f"{nome_file}_scanner.csv",
+        mime="text/csv",
+        use_container_width=True
+    )
+
+
+def mostra_scheda(d, espandi=False, prezzo_carico=None):
     rsi = d["rsi"]
     tb = d.get("tb", {})
     up_str = f" | 🎯 {d['upside']:+.1f}%" if d.get("upside") is not None else ""
     val_str = f" | {d['val_stato']}" if d.get("val_stato") and d["val_stato"] != "N/D" else ""
+    pnl_str = ""
+    if prezzo_carico and prezzo_carico > 0:
+        pnl = ((d["prezzo"] - prezzo_carico) / prezzo_carico) * 100
+        pnl_str = f" | 💼 P&L {pnl:+.1f}%"
+
     badge = (
         f"🔴 IPERCOMPRATO ({rsi:.1f})"
         if rsi > 70
         else (f"🟢 IPERVENDUTO ({rsi:.1f})" if rsi < 30 else f"⚪ Neutro ({rsi:.1f})")
     )
 
-    with st.expander(f"**{d['nome']}** ({d['prezzo']:.2f}€) | {badge}{val_str}{up_str}", expanded=espandi):
+    with st.expander(f"**{d['nome']}** ({d['prezzo']:.2f}€) | {badge}{val_str}{up_str}{pnl_str}", expanded=espandi):
+        if prezzo_carico and prezzo_carico > 0:
+            pnl_val = d["prezzo"] - prezzo_carico
+            pnl_pct = (pnl_val / prezzo_carico) * 100
+            st.info(f"💼 **Prezzo di carico:** {prezzo_carico:.2f}€ | **Differenza:** {pnl_val:+.2f}€ ({pnl_pct:+.1f}%)")
+
         st.markdown("#### 🧠 Lettura Automatica")
         for s in d["lettura"]:
             st.markdown(f"- {s}")
@@ -837,50 +1008,126 @@ def mostra_scheda(d, espandi=False):
                 st.markdown(f"- [{n['titolo']}]({n['link']}) *({n['editore']})*")
 
 
-tab_indice, tab_singolo = st.tabs(["📋 Scansione Indice", "🔍 Singolo Titolo"])
+def disegna_confronto_base100(d1, d2):
+    s1 = d1["storico_1y"]["Prezzo"].dropna()
+    s2 = d2["storico_1y"]["Prezzo"].dropna()
+    df_comb = pd.DataFrame({
+        d1["ticker"]: s1,
+        d2["ticker"]: s2
+    }).dropna()
 
-with tab_singolo:
-    ticker_input = st.text_input("Inserisci il simbolo Yahoo Finance (es. ENEL.MI, SAN.MC, SAP.DE)", value="ISP.MI").strip().upper()
-    if st.button("Analizza Singolo Titolo", type="primary", use_container_width=True):
-        if ticker_input:
-            with st.spinner(f"Analisi in corso per {ticker_input}..."):
-                res_singolo = analizza_titolo(ticker_input)
-                if res_singolo:
-                    st.session_state["risultato_singolo"] = res_singolo
-                else:
-                    st.error(f"Nessun dato trovato per '{ticker_input}'. Verifica il suffisso di borsa (.MI, .MC, .DE, .PA).")
+    if df_comb.empty or len(df_comb) < 2:
+        st.info("Storico insufficiente per calcolare il confronto base 100.")
+        return
 
-    if "risultato_singolo" in st.session_state:
-        mostra_scheda(st.session_state["risultato_singolo"], espandi=True)
+    df_norm = df_comb.div(df_comb.iloc[0]).mul(100).reset_index()
+    col_data = df_norm.columns[0]
+    df_melt = df_norm.melt(id_vars=[col_data], var_name="Titolo", value_name="Indice Base 100")
+
+    chart = alt.Chart(df_melt).mark_line().encode(
+        x=alt.X(f"{col_data}:T", title=""),
+        y=alt.Y("Indice Base 100:Q", scale=alt.Scale(zero=False), title="Performance (Base 100)"),
+        color=alt.Color("Titolo:N", scale=alt.Scale(range=["#29b5e8", "#ff9f36"]))
+    ).properties(height=260)
+    st.altair_chart(chart, use_container_width=True)
+
+
+tab_indice, tab_singolo, tab_confronto, tab_storico = st.tabs([
+    "📋 Scansione Indice", "🔍 Singolo Titolo", "⚖️ Confronto 2 Titoli", "🕒 Storico Scansioni"
+])
 
 with tab_indice:
     indice_scelto = st.selectbox("Lista titoli", list(INDICI.keys()))
-    filtro_val = st.selectbox("Filtro Valutazione Finanziaria", ["Tutti", "Sottovalutato 💎", "In linea ⚖️", "Sopravvalutato ⚠️"])
-    filtro_rsi = st.selectbox("Filtro RSI", ["Tutti", "Ipervenduto (< 30)", "Neutro (30 - 70)", "Ipercomprato (> 70)"])
-    filtro_trend = st.selectbox("Filtro Trend", ["Tutti", "Rialzista (Prezzo > SMA 50)", "Golden Cross (Prezzo > SMA 50 > SMA 200)", "Ribassista (Prezzo < SMA 50)"])
-    filtro_div = st.selectbox("Filtro Dividendo", ["Tutti", "> 2%", "> 4%", "> 6%"])
-    filtro_pot = st.selectbox("Filtro Potenziale (Target 12M)", ["Tutti", "Positivo (> 0%)", "> 10%", "> 20%"])
-    ordina_per = st.selectbox("Ordina risultati per", ["Nessuno (Ordine Lista)", "Valutazione (Score)", "RSI", "Potenziale Target 12M (%)", "Dividendo (%)", "P/E Ratio", "Prezzo"])
+    prezzi_carico_attivi = {}
+
+    if indice_scelto == "Watchlist Personalizzata":
+        wl_input = st.text_area(
+            "Inserisci i ticker separati da virgola o spazio",
+            value="ISP.MI, UCG.MI, ENEL.MI, SAP.DE, SAN.MC",
+            height=70
+        )
+        carico_input = st.text_input(
+            "Prezzi di carico opzionali (formato TICKER:PREZZO, separati da virgola)",
+            placeholder="es. ISP.MI:3.85, ENEL.MI:6.60"
+        )
+        lista_tickers, prezzi_carico_attivi = parse_watchlist_e_carico(wl_input, carico_input)
+    else:
+        carico_input = st.text_input(
+            "Prezzi di carico opzionali per i titoli dell'indice (TICKER:PREZZO)",
+            placeholder="es. ISP.MI:3.85, UCG.MI:36.50"
+        )
+        _, prezzi_carico_attivi = parse_watchlist_e_carico("", carico_input)
+        lista_tickers = INDICI[indice_scelto]
+
+    strategia_rapida = st.selectbox(
+        "Strategia Rapida (Preset)",
+        ["Nessuna (Usa filtri manuali)", "💎 Value + Alto Dividendo", "🟢 Rimbalzo Tecnico", "📈 Momentum Sano"]
+    )
+
+    if strategia_rapida == "💎 Value + Alto Dividendo":
+        filtro_val = st.selectbox("Filtro Valutazione Finanziaria", ["Sottovalutato 💎", "Tutti", "In linea ⚖️", "Sopravvalutato ⚠️"])
+        filtro_rsi = st.selectbox("Filtro RSI", ["Tutti", "Ipervenduto (< 30)", "Neutro (30 - 70)", "Ipercomprato (> 70)"])
+        filtro_trend = st.selectbox("Filtro Trend", ["Tutti", "Rialzista (Prezzo > SMA 50)", "Golden Cross (Prezzo > SMA 50 > SMA 200)", "Ribassista (Prezzo < SMA 50)"])
+        filtro_div = st.selectbox("Filtro Dividendo", ["> 4%", "Tutti", "> 2%", "> 6%"])
+        filtro_pot = st.selectbox("Filtro Potenziale (Target 12M)", ["Tutti", "Positivo (> 0%)", "> 10%", "> 20%"])
+    elif strategia_rapida == "🟢 Rimbalzo Tecnico":
+        filtro_val = st.selectbox("Filtro Valutazione Finanziaria", ["Tutti", "Sottovalutato 💎", "In linea ⚖️", "Sopravvalutato ⚠️"])
+        filtro_rsi = st.selectbox("Filtro RSI", ["Ipervenduto (< 30)", "Tutti", "Neutro (30 - 70)", "Ipercomprato (> 70)"])
+        filtro_trend = st.selectbox("Filtro Trend", ["Tutti", "Rialzista (Prezzo > SMA 50)", "Golden Cross (Prezzo > SMA 50 > SMA 200)", "Ribassista (Prezzo < SMA 50)"])
+        filtro_div = st.selectbox("Filtro Dividendo", ["Tutti", "> 2%", "> 4%", "> 6%"])
+        filtro_pot = st.selectbox("Filtro Potenziale (Target 12M)", ["Tutti", "Positivo (> 0%)", "> 10%", "> 20%"])
+    elif strategia_rapida == "📈 Momentum Sano":
+        filtro_val = st.selectbox("Filtro Valutazione Finanziaria", ["Tutti", "Sottovalutato 💎", "In linea ⚖️", "Sopravvalutato ⚠️"])
+        filtro_rsi = st.selectbox("Filtro RSI", ["Neutro (30 - 70)", "Tutti", "Ipervenduto (< 30)", "Ipercomprato (> 70)"])
+        filtro_trend = st.selectbox("Filtro Trend", ["Golden Cross (Prezzo > SMA 50 > SMA 200)", "Tutti", "Rialzista (Prezzo > SMA 50)", "Ribassista (Prezzo < SMA 50)"])
+        filtro_div = st.selectbox("Filtro Dividendo", ["Tutti", "> 2%", "> 4%", "> 6%"])
+        filtro_pot = st.selectbox("Filtro Potenziale (Target 12M)", ["Tutti", "Positivo (> 0%)", "> 10%", "> 20%"])
+    else:
+        filtro_val = st.selectbox("Filtro Valutazione Finanziaria", ["Tutti", "Sottovalutato 💎", "In linea ⚖️", "Sopravvalutato ⚠️"])
+        filtro_rsi = st.selectbox("Filtro RSI", ["Tutti", "Ipervenduto (< 30)", "Neutro (30 - 70)", "Ipercomprato (> 70)"])
+        filtro_trend = st.selectbox("Filtro Trend", ["Tutti", "Rialzista (Prezzo > SMA 50)", "Golden Cross (Prezzo > SMA 50 > SMA 200)", "Ribassista (Prezzo < SMA 50)"])
+        filtro_div = st.selectbox("Filtro Dividendo", ["Tutti", "> 2%", "> 4%", "> 6%"])
+        filtro_pot = st.selectbox("Filtro Potenziale (Target 12M)", ["Tutti", "Positivo (> 0%)", "> 10%", "> 20%"])
+
+    ordina_per = st.selectbox(
+        "Ordina risultati per",
+        ["Nessuno (Ordine Lista)", "Valutazione (Score)", "P&L (%)", "RSI", "Potenziale Target 12M (%)", "Dividendo (%)", "P/E Ratio", "Prezzo"]
+    )
     direzione = st.selectbox("Direzione ordinamento", ["Crescente (Dal più basso)", "Decrescente (Dal più alto)"])
 
     if st.button("Avvia Scansione", type="primary", use_container_width=True):
-        lista_tickers = INDICI[indice_scelto]
-        with st.spinner(f"Scansione di {len(lista_tickers)} titoli in {indice_scelto} in corso..."):
-            risultati_grezzi = scansiona_lista_parallela(lista_tickers)
+        if not lista_tickers:
+            st.warning("Inserisci almeno un ticker valido nella Watchlist.")
+        else:
+            risultati_grezzi = scansiona_con_progresso(lista_tickers)
+            ts_ora = pd.Timestamp.now().strftime("%d/%m/%Y %H:%M:%S")
             st.session_state["risultati_scansione"] = risultati_grezzi
             st.session_state["indice_scansionato"] = indice_scelto
+            st.session_state["carico_scansione"] = prezzi_carico_attivi
+            st.session_state["ultimo_aggiornamento"] = ts_ora
+            salva_scansione_locale(indice_scelto, ts_ora, risultati_grezzi)
 
     if "risultati_scansione" in st.session_state:
         dati_lista = st.session_state["risultati_scansione"]
         nome_idx = st.session_state.get("indice_scansionato", "")
+        carico_salvato = st.session_state.get("carico_scansione", {})
+        ultimo_agg = st.session_state.get("ultimo_aggiornamento", "")
 
         if not dati_lista:
             st.warning("Nessun dato recuperato. Riprova tra qualche secondo.")
         else:
+            if ultimo_agg:
+                st.caption(f"🕒 Ultimo aggiornamento: **{ultimo_agg}** (salvato nello storico locale)")
+
             mostra_riepilogo_valutazioni(dati_lista)
 
-            filtrati = list()
+            filtrati = []
             for d in dati_lista:
+                if strategia_rapida == "🟢 Rimbalzo Tecnico" and not (d["rsi"] < 35 and d["macd_bull"]):
+                    continue
+                if strategia_rapida == "📈 Momentum Sano" and not (45 <= d["rsi"] <= 65 and d["macd_bull"]):
+                    continue
+
                 if filtro_val != "Tutti" and d.get("val_stato") != filtro_val:
                     continue
                 if filtro_rsi == "Ipervenduto (< 30)" and d["rsi"] >= 30:
@@ -916,9 +1163,18 @@ with tab_indice:
 
                 filtrati.append(d)
 
+            def calc_pnl(item):
+                pc = carico_salvato.get(item["ticker"])
+                return ((item["prezzo"] - pc) / pc) * 100 if pc else None
+
             reverse_ord = direzione == "Decrescente (Dal più alto)"
             if ordina_per == "Valutazione (Score)":
                 filtrati.sort(key=lambda x: x.get("val_score", 0), reverse=reverse_ord)
+            elif ordina_per == "P&L (%)":
+                filtrati.sort(
+                    key=lambda x: calc_pnl(x) if calc_pnl(x) is not None else (-9999 if reverse_ord else 9999),
+                    reverse=reverse_ord
+                )
             elif ordina_per == "RSI":
                 filtrati.sort(key=lambda x: x["rsi"], reverse=reverse_ord)
             elif ordina_per == "Potenziale Target 12M (%)":
@@ -931,5 +1187,144 @@ with tab_indice:
                 filtrati.sort(key=lambda x: x["prezzo"], reverse=reverse_ord)
 
             st.success(f"Trovati **{len(filtrati)}** titoli su {len(dati_lista)} analizzati ({nome_idx}).")
+            mostra_tabella_e_export(filtrati, prezzi_carico=carico_salvato, nome_idx=nome_idx)
+            st.divider()
             for item in filtrati:
-                mostra_scheda(item, espandi=False)
+                mostra_scheda(item, espandi=False, prezzo_carico=carico_salvato.get(item["ticker"]))
+
+with tab_singolo:
+    ticker_input = st.text_input("Inserisci il simbolo Yahoo Finance (es. ENEL.MI, SAN.MC, SAP.DE)", value="ISP.MI").strip().upper()
+    carico_singolo = st.number_input("Prezzo di carico opzionale (€)", min_value=0.0, value=0.0, step=0.01)
+    if st.button("Analizza Singolo Titolo", type="primary", use_container_width=True):
+        if ticker_input:
+            with st.spinner(f"Analisi in corso per {ticker_input}..."):
+                res_singolo = analizza_titolo(ticker_input)
+                if res_singolo:
+                    st.session_state["risultato_singolo"] = res_singolo
+                    st.session_state["carico_singolo"] = carico_singolo if carico_singolo > 0 else None
+                else:
+                    st.error(f"Nessun dato trovato per '{ticker_input}'. Verifica il suffisso di borsa (.MI, .MC, .DE, .PA).")
+
+    if "risultato_singolo" in st.session_state:
+        mostra_scheda(
+            st.session_state["risultato_singolo"],
+            espandi=True,
+            prezzo_carico=st.session_state.get("carico_singolo")
+        )
+
+with tab_confronto:
+    c_in1, c_in2 = st.columns(2)
+    with c_in1:
+        tk_a = st.text_input("Titolo A", value="ISP.MI").strip().upper()
+    with c_in2:
+        tk_b = st.text_input("Titolo B", value="UCG.MI").strip().upper()
+
+    if st.button("Confronta Titoli", type="primary", use_container_width=True):
+        if tk_a and tk_b and tk_a != tk_b:
+            with st.spinner(f"Confronto di {tk_a} e {tk_b} in corso..."):
+                d_a = analizza_titolo(tk_a)
+                d_b = analizza_titolo(tk_b)
+                if d_a and d_b:
+                    st.session_state["confronto_pair"] = (d_a, d_b)
+                else:
+                    st.error("Impossibile recuperare i dati per uno o entrambi i titoli.")
+        elif tk_a == tk_b:
+            st.warning("Inserisci due ticker differenti per effettuare il confronto.")
+
+    if "confronto_pair" in st.session_state:
+        d_a, d_b = st.session_state["confronto_pair"]
+        _, _, _, pat_a = carica_extra_titolo(d_a["ticker"])
+        _, _, _, pat_b = carica_extra_titolo(d_b["ticker"])
+
+        st.markdown("### 📈 Performance Relativa a 1 Anno (Base 100)")
+        disegna_confronto_base100(d_a, d_b)
+
+        st.markdown("### 📊 Confronto Diretto Metriche")
+        df_cmp = pd.DataFrame({
+            "Metrica": [
+                "Prezzo Attuale (€)",
+                "Valutazione",
+                "Score Valutazione",
+                "Target 12M (€)",
+                "Potenziale Upside (%)",
+                "P/E Ratio",
+                "Dividendo (%)",
+                "RSI (14g)",
+                "Debt / Equity"
+            ],
+            f"{d_a['nome']} ({d_a['ticker']})": [
+                f"{d_a['prezzo']:.2f}€",
+                d_a.get("val_stato", "N/D"),
+                d_a.get("val_score", 0),
+                f"{d_a['target_analisti']:.2f}€" if d_a.get("target_analisti") else "N/D",
+                f"{d_a['upside']:+.1f}%" if d_a.get("upside") is not None else "N/D",
+                f"{d_a['pe']:.1f}x" if d_a.get("pe") else "N/D",
+                f"{(d_a['div_yield'] or 0) * 100:.2f}%",
+                f"{d_a['rsi']:.1f}",
+                pat_a.get("debt_equity", "N/D")
+            ],
+            f"{d_b['nome']} ({d_b['ticker']})": [
+                f"{d_b['prezzo']:.2f}€",
+                d_b.get("val_stato", "N/D"),
+                d_b.get("val_score", 0),
+                f"{d_b['target_analisti']:.2f}€" if d_b.get("target_analisti") else "N/D",
+                f"{d_b['upside']:+.1f}%" if d_b.get("upside") is not None else "N/D",
+                f"{d_b['pe']:.1f}x" if d_b.get("pe") else "N/D",
+                f"{(d_b['div_yield'] or 0) * 100:.2f}%",
+                f"{d_b['rsi']:.1f}",
+                pat_b.get("debt_equity", "N/D")
+            ]
+        })
+        st.dataframe(df_cmp, use_container_width=True, hide_index=True)
+
+with tab_storico:
+    sessioni_st = carica_storico_locale()
+    if not sessioni_st:
+        st.info("Non ci sono ancora scansioni salvate. Avvia una scansione nella prima scheda per registrarla automaticamente.")
+    else:
+        etichette = [s["_id"] for s in sessioni_st]
+        st.markdown(f"### 🕒 Scansioni Salvate ({len(sessioni_st)})")
+
+        if len(sessioni_st) >= 2:
+            st.markdown("#### 🔄 Confronto tra Due Scansioni")
+            col_s1, col_s2 = st.columns(2)
+            with col_s1:
+                idx_base = st.selectbox("Scansione Precedente", range(len(etichette)), index=len(etichette) - 2, format_func=lambda i: etichette[i])
+            with col_s2:
+                idx_nuova = st.selectbox("Scansione Recente", range(len(etichette)), index=len(etichette) - 1, format_func=lambda i: etichette[i])
+
+            map_base = {t["ticker"]: t for t in sessioni_st[idx_base]["titoli"]}
+            map_nuova = {t["ticker"]: t for t in sessioni_st[idx_nuova]["titoli"]}
+            comuni = [tk for tk in map_nuova if tk in map_base]
+
+            if comuni:
+                righe_diff = []
+                for tk in comuni:
+                    b = map_base[tk]
+                    n = map_nuova[tk]
+                    var_p = ((n["prezzo"] - b["prezzo"]) / b["prezzo"]) * 100 if b["prezzo"] else 0.0
+                    var_rsi = n["rsi"] - b["rsi"]
+                    var_score = n.get("val_score", 0) - b.get("val_score", 0)
+                    righe_diff.append({
+                        "Ticker": tk,
+                        "Azienda": n["nome"],
+                        "Prezzo Prec (€)": b["prezzo"],
+                        "Prezzo Att (€)": n["prezzo"],
+                        "Var. Prezzo (%)": round(var_p, 2),
+                        "Val. Prec": b.get("val_stato", "N/D"),
+                        "Val. Att": n.get("val_stato", "N/D"),
+                        "Δ Score": var_score,
+                        "Δ RSI": round(var_rsi, 1),
+                    })
+                st.dataframe(pd.DataFrame(righe_diff), use_container_width=True, hide_index=True)
+            else:
+                st.caption("Nessun ticker in comune tra le due scansioni selezionate.")
+
+        st.divider()
+        st.markdown("#### 📄 Dettaglio Singola Scansione")
+        idx_sel = st.selectbox("Seleziona una scansione", range(len(etichette)), index=len(etichette) - 1, format_func=lambda i: etichette[i], key="sel_dettaglio_storico")
+        st.dataframe(pd.DataFrame(sessioni_st[idx_sel]["titoli"]), use_container_width=True, hide_index=True)
+
+        if st.button("🗑️ Cancella Storico Locale", use_container_width=True):
+            cancella_storico_locale()
+            st.rerun()
