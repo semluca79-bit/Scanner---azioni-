@@ -139,6 +139,71 @@ def traduci(testo):
         return testo
 
 
+def calcola_valutazione_finanziaria(pe, upside, debt_to_equity_pct=None, revenue_growth=None):
+    score = 0
+    fattori = []
+    segnali_validi = 0
+
+    if upside is not None:
+        segnali_validi += 1
+        if upside >= 20:
+            score += 2
+            fattori.append(f"upside analisti elevato ({upside:+.1f}%)")
+        elif upside >= 10:
+            score += 1
+            fattori.append(f"upside analisti positivo ({upside:+.1f}%)")
+        elif upside <= -15:
+            score -= 2
+            fattori.append(f"prezzo sopra target analisti ({upside:+.1f}%)")
+        elif upside < 0:
+            score -= 1
+            fattori.append(f"leggero scarto negativo vs target ({upside:+.1f}%)")
+
+    if pe is not None and pe > 0:
+        segnali_validi += 1
+        if pe < 10:
+            score += 2
+            fattori.append(f"P/E molto contenuto ({pe:.1f}x)")
+        elif pe < 15:
+            score += 1
+            fattori.append(f"P/E moderato ({pe:.1f}x)")
+        elif pe > 35:
+            score -= 2
+            fattori.append(f"P/E molto elevato ({pe:.1f}x)")
+        elif pe > 25:
+            score -= 1
+            fattori.append(f"P/E elevato ({pe:.1f}x)")
+
+    if debt_to_equity_pct is not None:
+        if debt_to_equity_pct < 60:
+            score += 1
+            fattori.append(f"bassa leva D/E ({debt_to_equity_pct:.0f}%)")
+        elif debt_to_equity_pct > 220:
+            score -= 1
+            fattori.append(f"leva finanziaria alta D/E ({debt_to_equity_pct:.0f}%)")
+
+    if revenue_growth is not None:
+        if revenue_growth > 0.10:
+            score += 1
+            fattori.append(f"ricavi in forte crescita ({revenue_growth * 100:+.1f}%)")
+        elif revenue_growth < -0.08:
+            score -= 1
+            fattori.append(f"ricavi in contrazione ({revenue_growth * 100:+.1f}%)")
+
+    if segnali_validi == 0 and not fattori:
+        return "N/D", 0, "Dati fondamentali insufficienti per stimare il fair value."
+
+    if score >= 2:
+        stato = "Sottovalutato 💎"
+    elif score <= -2:
+        stato = "Sopravvalutato ⚠️"
+    else:
+        stato = "In linea ⚖️"
+
+    motivo = ", ".join(fattori) if fattori else "Multipli e target price su livelli equilibrati."
+    return stato, score, motivo.capitalize()
+
+
 def genera_lettura_titolo(d):
     spunti = []
     p = d["prezzo"]
@@ -150,6 +215,8 @@ def genera_lettura_titolo(d):
     div = d["div_yield"]
     tb = d.get("tb", {})
 
+    if d.get("val_stato") and d["val_stato"] != "N/D":
+        spunti.append(f"🏦 **Valutazione Finanziaria:** **{d['val_stato']}** — {d.get('val_motivo', '')}")
     if tb.get("trend_breve") != "N/D" or tb.get("trend_medio") != "N/D":
         spunti.append(f"📡 **Quadro Tecnico:** Breve *{tb.get('trend_breve')}* | Medio *{tb.get('trend_medio')}*.")
     if d.get("upside") is not None:
@@ -421,7 +488,6 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, usa_paus
         min_storico = float(info.get("allTimeLow") or s2y["Low"].min())
         max_storico = float(info.get("allTimeHigh") or s2y["High"].max())
 
-        # Calcolo P/E Ratio con fallback su EPS e Market Cap / Utile Netto
         pe = info.get("trailingPE") or info.get("forwardPE")
         if not pe or pe <= 0:
             eps = info.get("trailingEps") or info.get("forwardEps")
@@ -436,7 +502,6 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, usa_paus
             except Exception:
                 pass
 
-        # Calcolo Dividend Yield con fallback su trailingAnnualDividendYield e storico 365g
         raw_div = info.get("dividendYield") or info.get("trailingAnnualDividendYield") or 0
         div_y = raw_div / 100 if raw_div > 0.25 else raw_div
 
@@ -459,6 +524,15 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, usa_paus
         target_analisti = info.get("targetMeanPrice")
         upside = ((target_analisti - prezzo_att) / prezzo_att) * 100 if (target_analisti and prezzo_att > 0) else None
         ricavi_gr = info.get("revenueGrowth")
+        de_ratio_info = info.get("debtToEquity")
+        de_pct = float(de_ratio_info) if de_ratio_info is not None else None
+
+        val_stato, val_score, val_motivo = calcola_valutazione_finanziaria(
+            pe=pe,
+            upside=upside,
+            debt_to_equity_pct=de_pct,
+            revenue_growth=ricavi_gr
+        )
 
         ult_20 = s2y.tail(20)
         ult_60 = s2y.tail(60)
@@ -508,6 +582,9 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, usa_paus
             "target_analisti": target_analisti,
             "upside": upside,
             "crescita_ricavi": ricavi_gr,
+            "val_stato": val_stato,
+            "val_score": val_score,
+            "val_motivo": val_motivo,
             "tb": tb_dati,
             "storico_1d": s1d,
             "storico_1m": s1m,
@@ -588,17 +665,57 @@ def disegna_grafico(df):
     st.altair_chart(chart, use_container_width=True)
 
 
+def mostra_riepilogo_valutazioni(dati_lista):
+    sottovalutati = sorted(
+        [d for d in dati_lista if d.get("val_stato") == "Sottovalutato 💎"],
+        key=lambda x: (x.get("val_score", 0), x.get("upside") if x.get("upside") is not None else -999),
+        reverse=True
+    )
+    sopravvalutati = sorted(
+        [d for d in dati_lista if d.get("val_stato") == "Sopravvalutato ⚠️"],
+        key=lambda x: (x.get("val_score", 0), x.get("upside") if x.get("upside") is not None else 999)
+    )
+
+    if not sottovalutati and not sopravvalutati:
+        return
+
+    with st.container(border=True):
+        st.markdown("### ⚖️ Sintesi Valutazioni Finanziarie (Indice)")
+        col_sotto, col_sopra = st.columns(2)
+
+        with col_sotto:
+            st.markdown(f"#### 💎 Sottovalutati ({len(sottovalutati)})")
+            if sottovalutati:
+                for d in sottovalutati:
+                    pe_txt = f"P/E {d['pe']:.1f}x" if d.get("pe") else "P/E N/D"
+                    up_txt = f"Target {d['upside']:+.1f}%" if d.get("upside") is not None else "Target N/D"
+                    st.markdown(f"- **{d['nome']}** (`{d['ticker']}`) — {d['prezzo']:.2f}€ | {pe_txt} | {up_txt}")
+            else:
+                st.caption("Nessun titolo classificato come sottovalutato.")
+
+        with col_sopra:
+            st.markdown(f"#### ⚠️ Sopravvalutati ({len(sopravvalutati)})")
+            if sopravvalutati:
+                for d in sopravvalutati:
+                    pe_txt = f"P/E {d['pe']:.1f}x" if d.get("pe") else "P/E N/D"
+                    up_txt = f"Target {d['upside']:+.1f}%" if d.get("upside") is not None else "Target N/D"
+                    st.markdown(f"- **{d['nome']}** (`{d['ticker']}`) — {d['prezzo']:.2f}€ | {pe_txt} | {up_txt}")
+            else:
+                st.caption("Nessun titolo classificato come sopravvalutato.")
+
+
 def mostra_scheda(d, espandi=False):
     rsi = d["rsi"]
     tb = d.get("tb", {})
     up_str = f" | 🎯 {d['upside']:+.1f}%" if d.get("upside") is not None else ""
+    val_str = f" | {d['val_stato']}" if d.get("val_stato") and d["val_stato"] != "N/D" else ""
     badge = (
         f"🔴 IPERCOMPRATO ({rsi:.1f})"
         if rsi > 70
         else (f"🟢 IPERVENDUTO ({rsi:.1f})" if rsi < 30 else f"⚪ Neutro ({rsi:.1f})")
     )
 
-    with st.expander(f"**{d['nome']}** ({d['prezzo']:.2f}€) | {badge}{up_str}", expanded=espandi):
+    with st.expander(f"**{d['nome']}** ({d['prezzo']:.2f}€) | {badge}{val_str}{up_str}", expanded=espandi):
         st.markdown("#### 🧠 Lettura Automatica")
         for s in d["lettura"]:
             st.markdown(f"- {s}")
@@ -713,11 +830,12 @@ with tab_singolo:
 
 with tab_indice:
     indice_scelto = st.selectbox("Lista titoli", list(INDICI.keys()))
+    filtro_val = st.selectbox("Filtro Valutazione Finanziaria", ["Tutti", "Sottovalutato 💎", "In linea ⚖️", "Sopravvalutato ⚠️"])
     filtro_rsi = st.selectbox("Filtro RSI", ["Tutti", "Ipervenduto (< 30)", "Neutro (30 - 70)", "Ipercomprato (> 70)"])
     filtro_trend = st.selectbox("Filtro Trend", ["Tutti", "Rialzista (Prezzo > SMA 50)", "Golden Cross (Prezzo > SMA 50 > SMA 200)", "Ribassista (Prezzo < SMA 50)"])
     filtro_div = st.selectbox("Filtro Dividendo", ["Tutti", "> 2%", "> 4%", "> 6%"])
     filtro_pot = st.selectbox("Filtro Potenziale (Target 12M)", ["Tutti", "Positivo (> 0%)", "> 10%", "> 20%"])
-    ordina_per = st.selectbox("Ordina risultati per", ["Nessuno (Ordine Lista)", "RSI", "Potenziale Target 12M (%)", "Dividendo (%)", "P/E Ratio", "Prezzo"])
+    ordina_per = st.selectbox("Ordina risultati per", ["Nessuno (Ordine Lista)", "Valutazione (Score)", "RSI", "Potenziale Target 12M (%)", "Dividendo (%)", "P/E Ratio", "Prezzo"])
     direzione = st.selectbox("Direzione ordinamento", ["Crescente (Dal più basso)", "Decrescente (Dal più alto)"])
 
     if st.button("Avvia Scansione", type="primary", use_container_width=True):
@@ -734,8 +852,12 @@ with tab_indice:
         if not dati_lista:
             st.warning("Nessun dato recuperato. Riprova tra qualche secondo.")
         else:
+            mostra_riepilogo_valutazioni(dati_lista)
+
             filtrati = list()
             for d in dati_lista:
+                if filtro_val != "Tutti" and d.get("val_stato") != filtro_val:
+                    continue
                 if filtro_rsi == "Ipervenduto (< 30)" and d["rsi"] >= 30:
                     continue
                 if filtro_rsi == "Neutro (30 - 70)" and not (30 <= d["rsi"] <= 70):
@@ -770,7 +892,9 @@ with tab_indice:
                 filtrati.append(d)
 
             reverse_ord = direzione == "Decrescente (Dal più alto)"
-            if ordina_per == "RSI":
+            if ordina_per == "Valutazione (Score)":
+                filtrati.sort(key=lambda x: x.get("val_score", 0), reverse=reverse_ord)
+            elif ordina_per == "RSI":
                 filtrati.sort(key=lambda x: x["rsi"], reverse=reverse_ord)
             elif ordina_per == "Potenziale Target 12M (%)":
                 filtrati.sort(key=lambda x: x["upside"] if x["upside"] is not None else (-9999 if reverse_ord else 9999), reverse=reverse_ord)
