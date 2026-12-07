@@ -327,10 +327,7 @@ def carica_extra_titolo(ticker):
             tit = c.get("title", "")
             prov = c.get("provider")
             ed = prov.get("displayName", "News") if isinstance(prov, dict) else c.get("publisher", "News")
-                if tit: 
-            pass    
-    except Exception as e:
-        pass
+                
             
 def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, usa_pausa=False):
     try:
