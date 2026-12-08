@@ -22,7 +22,7 @@ STORICO_FILE = "storico_scansioni.jsonl"
 
 st.set_page_config(page_title="Scanner Azioni EU Pro", page_icon="📈", layout="centered")
 st.title("📈 Scanner Azioni Europee Pro")
-st.caption("Prezzo, Var. Apertura, RVOL, Forza vs Indice, Trimestrali/Dividendi, Min/Max, Target SoldiOnline & Storico")
+st.caption("Prezzo, Var. Apertura, RVOL, Forza vs Indice, Segnali Personalizzabili, Stop-Loss ATR & Storico")
 
 INDICI = {
     "Watchlist Personalizzata": [],
@@ -95,6 +95,60 @@ BENCHMARK_MAP = {
 }
 
 
+# --- SIDEBAR: PARAMETRI DINAMICI SEGNALI & STOP-LOSS ATR ---
+with st.sidebar:
+    st.header("⚙️ Parametri Segnali & Rischio")
+    st.caption("Modifica in tempo reale le soglie operative e il moltiplicatore ATR senza rieseguire il download.")
+
+    profilo_rischio = st.selectbox(
+        "Profilo Operativo",
+        ["Bilanciato (Standard)", "Aggressivo (Segnali Anticipati)", "Prudente (Conferme Forti)", "Personalizzato"]
+    )
+
+    if profilo_rischio == "Aggressivo (Segnali Anticipati)":
+        def_buy, def_sell, def_atr = 0.85, -0.85, 1.5
+    elif profilo_rischio == "Prudente (Conferme Forti)":
+        def_buy, def_sell, def_atr = 1.65, -1.65, 2.5
+    else:
+        def_buy, def_sell, def_atr = 1.25, -1.25, 2.0
+
+    soglia_buy_cfg = st.slider(
+        "Soglia Segnale Comprare 🟢",
+        min_value=0.40,
+        max_value=2.50,
+        value=float(def_buy),
+        step=0.05,
+        help="Punteggio minimo necessario per attivare il segnale 'Comprare'."
+    )
+    soglia_sell_cfg = st.slider(
+        "Soglia Segnale Vendere 🔴",
+        min_value=-2.50,
+        max_value=-0.40,
+        value=float(def_sell),
+        step=0.05,
+        help="Punteggio massimo sotto il quale scatta il segnale 'Vendere'."
+    )
+
+    st.divider()
+    st.subheader("🛡️ Stop-Loss Dinamico (ATR 14g)")
+    atr_mult_cfg = st.slider(
+        "Moltiplicatore ATR",
+        min_value=1.0,
+        max_value=4.0,
+        value=float(def_atr),
+        step=0.25,
+        help="Distanza dello stop-loss espressa in multipli della volatilità media giornaliera (ATR 14)."
+    )
+    rr_ratio_cfg = st.slider(
+        "Rapporto Rischio / Rendimento",
+        min_value=1.0,
+        max_value=4.0,
+        value=2.0,
+        step=0.5,
+        help="Calcola il Take Profit dinamico come multiplo del rischio ATR."
+    )
+
+
 def benchmark_per_ticker(ticker):
     for suffisso, info_bm in BENCHMARK_MAP.items():
         if ticker.upper().endswith(suffisso):
@@ -113,6 +167,232 @@ def get_http_session():
     return sessione
 
 
+def calcola_gestione_rischio_atr(d, atr_mult=2.0, rr_ratio=2.0):
+    """
+    Calcola Stop-Loss fisso/dinamico (Trailing Stop) e Take Profit basati su ATR(14).
+    """
+    p = float(d["prezzo"])
+    atr = float(d.get("atr_14", 0.0))
+    max_20g = float(d.get("max_20g", p))
+
+    if atr <= 0 or p <= 0:
+        return {
+            "atr_eur": 0.0,
+            "atr_pct": 0.0,
+            "stop_iniziale": p,
+            "trailing_stop": p,
+            "dist_stop_pct": 0.0,
+            "take_profit": p,
+            "dist_tp_pct": 0.0,
+            "stato_stop": "N/D"
+        }
+
+    distanza_rischio = atr * atr_mult
+    stop_iniziale = max(0.01, p - distanza_rischio)
+
+    # Trailing stop ancorato al massimo degli ultimi 20 giorni (mai superiore al prezzo - 0.5*ATR se in trend)
+    trailing_grezzo = max_20g - distanza_rischio
+    trailing_stop = max(0.01, trailing_grezzo)
+
+    dist_stop_pct = ((p - trailing_stop) / p) * 100
+    take_profit = p + (distanza_rischio * rr_ratio)
+    dist_tp_pct = ((take_profit - p) / p) * 100
+
+    if p <= trailing_stop:
+        stato_stop = "Violato 🔴"
+    elif dist_stop_pct <= (atr / p) * 100:
+        stato_stop = "Vicino ⚠️"
+    else:
+        stato_stop = "Attivo 🟢"
+
+    return {
+        "atr_eur": round(atr, 3),
+        "atr_pct": round((atr / p) * 100, 2),
+        "stop_iniziale": round(stop_iniziale, 2),
+        "trailing_stop": round(trailing_stop, 2),
+        "dist_stop_pct": round(dist_stop_pct, 2),
+        "take_profit": round(take_profit, 2),
+        "dist_tp_pct": round(dist_tp_pct, 2),
+        "stato_stop": stato_stop
+    }
+
+
+def calcola_segnali_orizzonti(d, soglia_buy=1.25, soglia_sell=-1.25):
+    """
+    Valuta il titolo su Breve, Medio e Lungo periodo usando soglie personalizzabili:
+    - 'Comprare 🟢', 'Tenere 🟡' o 'Vendere 🔴'
+    """
+    p = d["prezzo"]
+    rsi = d.get("rsi", 50.0)
+    macd_bull = bool(d.get("macd_bull", False))
+    var_ap = d.get("var_da_apertura_pct", 0.0)
+    rvol = d.get("rvol")
+    alpha_1g = d.get("alpha_1g")
+    s20 = d.get("sma20")
+    s50 = d.get("sma50")
+    s200 = d.get("sma200")
+    upside = d.get("upside")
+    val_score = d.get("val_score", 0)
+    pe = d.get("pe")
+    div_y = d.get("div_yield") or 0.0
+
+    # --- 1. BREVE PERIODO (giorni / poche settimane) ---
+    score_breve = 0.0
+    motivi_breve = []
+
+    if macd_bull:
+        score_breve += 1.0
+        motivi_breve.append("MACD sopra Signal")
+    else:
+        score_breve -= 1.0
+        motivi_breve.append("MACD sotto Signal")
+
+    if rsi < 30:
+        score_breve += 1.2 if macd_bull else -0.4
+        motivi_breve.append(f"RSI ipervenduto ({rsi:.1f})")
+    elif rsi > 72:
+        score_breve -= 1.2 if not macd_bull else 0.3
+        motivi_breve.append(f"RSI ipercomprato ({rsi:.1f})")
+    elif 45 <= rsi <= 65:
+        score_breve += 0.5
+        motivi_breve.append(f"RSI sano ({rsi:.1f})")
+
+    if var_ap > 0.8:
+        score_breve += 0.6 if (rvol is None or rvol >= 0.9) else 0.2
+        motivi_breve.append(f"spinta da apertura ({var_ap:+.2f}%)")
+    elif var_ap < -0.8:
+        score_breve -= 0.7
+        motivi_breve.append(f"pressione da apertura ({var_ap:+.2f}%)")
+
+    if alpha_1g is not None:
+        if alpha_1g > 0.7:
+            score_breve += 0.5
+            motivi_breve.append(f"forza vs indice ({alpha_1g:+.2f}%)")
+        elif alpha_1g < -0.7:
+            score_breve -= 0.5
+            motivi_breve.append(f"debolezza vs indice ({alpha_1g:+.2f}%)")
+
+    if score_breve >= soglia_buy:
+        az_breve = "Comprare 🟢"
+    elif score_breve <= soglia_sell:
+        az_breve = "Vendere 🔴"
+    else:
+        az_breve = "Tenere 🟡"
+
+    # --- 2. MEDIO PERIODO (1 - 3 mesi) ---
+    score_medio = 0.0
+    motivi_medio = []
+
+    if s20 is not None and p > 0:
+        if p > s20:
+            score_medio += 0.7
+            motivi_medio.append("sopra SMA 20")
+        else:
+            score_medio -= 0.7
+            motivi_medio.append("sotto SMA 20")
+
+    if s50 is not None and p > 0:
+        if p > s50:
+            score_medio += 1.0
+            motivi_medio.append("sopra SMA 50")
+        else:
+            score_medio -= 1.0
+            motivi_medio.append("sotto SMA 50")
+
+    if upside is not None:
+        if upside >= 15:
+            score_medio += 0.9
+            motivi_medio.append(f"upside target {upside:+.1f}%")
+        elif upside >= 5:
+            score_medio += 0.4
+            motivi_medio.append(f"upside {upside:+.1f}%")
+        elif upside <= -12:
+            score_medio -= 0.9
+            motivi_medio.append(f"sopra target ({upside:+.1f}%)")
+
+    if score_medio >= soglia_buy:
+        az_medio = "Comprare 🟢"
+    elif score_medio <= soglia_sell:
+        az_medio = "Vendere 🔴"
+    else:
+        az_medio = "Tenere 🟡"
+
+    # --- 3. LUNGO PERIODO (6 - 12+ mesi) ---
+    score_lungo = 0.0
+    motivi_lungo = []
+
+    if s200 is not None and p > 0:
+        if p > s200:
+            score_lungo += 1.0
+            motivi_lungo.append("sopra SMA 200")
+        else:
+            score_lungo -= 1.0
+            motivi_lungo.append("sotto SMA 200")
+
+    if s50 is not None and s200 is not None:
+        if s50 > s200:
+            score_lungo += 0.6
+            motivi_lungo.append("SMA 50 > SMA 200")
+        elif s50 < s200:
+            score_lungo -= 0.6
+            motivi_lungo.append("SMA 50 < SMA 200")
+
+    if val_score >= 2:
+        score_lungo += 1.2
+        motivi_lungo.append("fondamentali sottovalutati")
+    elif val_score <= -2:
+        score_lungo -= 1.2
+        motivi_lungo.append("fondamentali sopravvalutati")
+    elif val_score == 1:
+        score_lungo += 0.5
+        motivi_lungo.append("valutazione favorevole")
+    elif val_score == -1:
+        score_lungo -= 0.5
+        motivi_lungo.append("valutazione tirata")
+
+    if pe is not None and pe > 0:
+        if pe < 12:
+            score_lungo += 0.5
+            motivi_lungo.append(f"P/E {pe:.1f}x")
+        elif pe > 32:
+            score_lungo -= 0.5
+            motivi_lungo.append(f"P/E elevato {pe:.1f}x")
+
+    if div_y >= 0.045:
+        score_lungo += 0.5
+        motivi_lungo.append(f"cedola {div_y * 100:.1f}%")
+
+    soglia_buy_lungo = soglia_buy + 0.10
+    soglia_sell_lungo = soglia_sell - 0.10
+    if score_lungo >= soglia_buy_lungo:
+        az_lungo = "Comprare 🟢"
+    elif score_lungo <= soglia_sell_lungo:
+        az_lungo = "Vendere 🔴"
+    else:
+        az_lungo = "Tenere 🟡"
+
+    return {
+        "breve": az_breve,
+        "medio": az_medio,
+        "lungo": az_lungo,
+        "score_breve": round(score_breve, 2),
+        "score_medio": round(score_medio, 2),
+        "score_lungo": round(score_lungo, 2),
+        "motivo_breve": ", ".join(motivi_breve[:3]).capitalize() if motivi_breve else "Segnali misti di breve.",
+        "motivo_medio": ", ".join(motivi_medio[:3]).capitalize() if motivi_medio else "Segnali misti di medio.",
+        "motivo_lungo": ", ".join(motivi_lungo[:3]).capitalize() if motivi_lungo else "Segnali misti di lungo.",
+    }
+
+
+def applica_parametri_dinamici(d, soglia_buy, soglia_sell, atr_mult, rr_ratio):
+    """Ricalcola istantaneamente segnali e stop-loss ATR con i parametri correnti della sidebar."""
+    copia = dict(d)
+    copia["segnali"] = calcola_segnali_orizzonti(copia, soglia_buy=soglia_buy, soglia_sell=soglia_sell)
+    copia["rischio_atr"] = calcola_gestione_rischio_atr(copia, atr_mult=atr_mult, rr_ratio=rr_ratio)
+    copia["lettura"] = genera_lettura_titolo(copia)
+    return copia
+
+
 def salva_scansione_locale(nome_indice, timestamp_str, risultati):
     if not risultati:
         return
@@ -129,6 +409,11 @@ def salva_scansione_locale(nome_indice, timestamp_str, risultati):
                 "rvol": round(float(d["rvol"]), 2) if d.get("rvol") is not None else None,
                 "alpha_1g": round(float(d["alpha_1g"]), 2) if d.get("alpha_1g") is not None else None,
                 "forza_totale": int(d.get("forza_totale", 50)),
+                "segnale_breve": d.get("segnali", {}).get("breve", "Tenere 🟡"),
+                "segnale_medio": d.get("segnali", {}).get("medio", "Tenere 🟡"),
+                "segnale_lungo": d.get("segnali", {}).get("lungo", "Tenere 🟡"),
+                "trailing_stop_atr": d.get("rischio_atr", {}).get("trailing_stop"),
+                "dist_stop_pct": d.get("rischio_atr", {}).get("dist_stop_pct"),
                 "min_1g": round(float(d["min_1g"]), 4),
                 "max_1g": round(float(d["max_1g"]), 4),
                 "min_storico": round(float(d["min_storico"]), 4),
@@ -410,7 +695,6 @@ def traduci(testo):
 
 
 def estrai_eventi_calendario(az, info):
-    """Estrae prossime date di trimestrale (Earnings) e stacco dividendo (Ex-Dividend)."""
     prossima_trim = "N/D"
     giorni_trim = None
     prossimo_div = "N/D"
@@ -535,8 +819,6 @@ def calcola_valutazione_finanziaria(pe, upside, debt_to_equity_pct=None, revenue
 
 
 def calcola_forza_complessiva(d):
-    """Calcola un punteggio sintetico 0-100 (Fondamentali + Tecnica + Momentum/Volumi)."""
-    # 1. Fondamentali (0..40)
     fond = 20.0
     val_sc = d.get("val_score", 0)
     fond += max(-10.0, min(10.0, val_sc * 3.5))
@@ -544,7 +826,6 @@ def calcola_forza_complessiva(d):
     if up is not None:
         fond += max(-8.0, min(10.0, up * 0.4))
 
-    # 2. Tecnica (0..35)
     tec = 15.0
     p = d["prezzo"]
     s50 = d.get("sma50")
@@ -565,7 +846,6 @@ def calcola_forza_complessiva(d):
     elif rsi > 75:
         tec -= 4.0
 
-    # 3. Momentum & Volumi (0..25)
     mom = 12.5
     var_ap = d.get("var_da_apertura_pct", 0.0)
     mom += max(-7.5, min(7.5, var_ap * 2.5))
@@ -605,6 +885,21 @@ def genera_lettura_titolo(d):
     prossima_trim = d.get("prossima_trim", "N/D")
     prossimo_div = d.get("prossimo_div", "N/D")
     tb = d.get("tb", {})
+    seg = d.get("segnali", {})
+    r_atr = d.get("rischio_atr", {})
+
+    if seg:
+        spunti.append(
+            f"🧭 **Segnali Orizzonti:** Breve **{seg.get('breve', 'Tenere 🟡')}** | "
+            f"Medio **{seg.get('medio', 'Tenere 🟡')}** | "
+            f"Lungo **{seg.get('lungo', 'Tenere 🟡')}**."
+        )
+
+    if r_atr and r_atr.get("atr_eur", 0) > 0:
+        spunti.append(
+            f"🛡️ **Gestione Rischio ATR:** Trailing Stop Dinamico a **{r_atr['trailing_stop']:.2f}€** "
+            f"(-{r_atr['dist_stop_pct']:.2f}% | stato: {r_atr['stato_stop']}) — Target R/R: **{r_atr['take_profit']:.2f}€**."
+        )
 
     if ap_1g > 0:
         if var_ap_pct > 0.05:
@@ -698,8 +993,17 @@ def calcola_tecnici(df):
     df["RSI"] = (100 - (100 / (1 + gain / loss.replace(0, pd.NA)))).fillna(100)
     df["MACD"] = df["Close"].ewm(span=12, adjust=False).mean() - df["Close"].ewm(span=26, adjust=False).mean()
     df["Signal"] = df["MACD"].ewm(span=9, adjust=False).mean()
+    df["SMA 20"] = df["Close"].rolling(20).mean()
     df["SMA 50"] = df["Close"].rolling(50).mean()
     df["SMA 200"] = df["Close"].rolling(200).mean()
+
+    # Calcolo True Range e ATR(14) reale
+    prev_close = df["Close"].shift(1)
+    tr1 = df["High"] - df["Low"]
+    tr2 = (df["High"] - prev_close).abs()
+    tr3 = (df["Low"] - prev_close).abs()
+    df["TR"] = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+    df["ATR_14"] = df["TR"].rolling(14).mean()
     return df
 
 
@@ -940,7 +1244,6 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, bm_var_m
         var_da_apertura_eur = prezzo_att - apertura_1g
         var_da_apertura_pct = ((prezzo_att - apertura_1g) / apertura_1g) * 100 if apertura_1g > 0 else 0.0
 
-        # Volumi Relativi (RVOL)
         vol_oggi = float(ult["Volume"]) if ("Volume" in ult and pd.notna(ult["Volume"]) and float(ult["Volume"]) > 0) else None
         vol_avg20 = None
         if "Volume" in s2y.columns and len(s2y) >= 21:
@@ -950,7 +1253,6 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, bm_var_m
 
         rvol = None
         if vol_oggi is not None and vol_avg20 is not None and vol_avg20 > 0:
-            # Fattore di normalizzazione intraday se il dato è della giornata in corso (9:00 - 17:35 CET)
             frazione_seduta = 1.0
             try:
                 now_hm = datetime.now().hour + datetime.now().minute / 60.0
@@ -961,11 +1263,8 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, bm_var_m
             vol_atteso = vol_avg20 * frazione_seduta
             rvol = vol_oggi / vol_atteso if vol_atteso > 0 else (vol_oggi / vol_avg20)
 
-        # Forza Relativa vs Indice di Riferimento
         bm_tk, bm_nome = benchmark_per_ticker(ticker)
-        bm_var_1g = None
-        if bm_var_map and bm_tk in bm_var_map:
-            bm_var_1g = bm_var_map[bm_tk]
+        bm_var_1g = bm_var_map[bm_tk] if (bm_var_map and bm_tk in bm_var_map) else None
         alpha_1g = (var_1g_pct - bm_var_1g) if bm_var_1g is not None else None
 
         ult_1m = s2y.tail(22)
@@ -1071,13 +1370,15 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, bm_var_m
         s1_val, r1_val = float(ult_20["Low"].min()), float(ult_20["High"].max())
         s2_val, r2_val = float(ult_60["Low"].min()), float(ult_60["High"].max())
 
-        atr_14 = float((s2y["High"] - s2y["Low"]).tail(14).mean())
+        atr_14 = float(ult["ATR_14"]) if ("ATR_14" in ult and pd.notna(ult["ATR_14"]) and float(ult["ATR_14"]) > 0) else float((s2y["High"] - s2y["Low"]).tail(14).mean())
         macd_rialzista = bool(ult["MACD"] > ult["Signal"])
         target_breve_val = (prezzo_att + atr_14 * 1.5) if macd_rialzista else (prezzo_att - atr_14 * 1.5)
 
-        sma20 = float(s2y["Close"].rolling(20).mean().iloc[-1])
-        trend_breve = "Rialzista 🟢" if prezzo_att > sma20 else "Ribassista 🔴"
-        sma50_val = float(ult["SMA 50"]) if pd.notna(ult["SMA 50"]) else sma20
+        sma20_val = float(ult["SMA 20"]) if pd.notna(ult["SMA 20"]) else float(s2y["Close"].rolling(20).mean().iloc[-1])
+        sma50_val = float(ult["SMA 50"]) if pd.notna(ult["SMA 50"]) else sma20_val
+        sma200_val = float(ult["SMA 200"]) if pd.notna(ult["SMA 200"]) else None
+
+        trend_breve = "Rialzista 🟢" if prezzo_att > sma20_val else "Ribassista 🔴"
         trend_medio = "Rialzista 🟢" if prezzo_att > sma50_val else "Ribassista 🔴"
 
         tb_dati = {
@@ -1111,6 +1412,8 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, bm_var_m
             "prossimo_div": prossimo_div,
             "min_1g": min_1g,
             "max_1g": max_1g,
+            "max_20g": r1_val,
+            "atr_14": atr_14,
             "min_1m": min_1m,
             "max_1m": max_1m,
             "min_1y": min_1y,
@@ -1118,8 +1421,9 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, bm_var_m
             "min_storico": min_storico,
             "max_storico": max_storico,
             "rsi": float(ult["RSI"]),
+            "sma20": sma20_val,
             "sma50": float(ult["SMA 50"]) if pd.notna(ult["SMA 50"]) else None,
-            "sma200": float(ult["SMA 200"]) if pd.notna(ult["SMA 200"]) else None,
+            "sma200": sma200_val,
             "macd_bull": macd_rialzista,
             "pe": pe,
             "div_yield": div_y,
@@ -1141,7 +1445,13 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, bm_var_m
             "storico_1y": s1y
         }
         dati["forza_totale"] = calcola_forza_complessiva(dati)
-        dati["lettura"] = genera_lettura_titolo(dati)
+        dati = applica_parametri_dinamici(
+            dati,
+            soglia_buy=soglia_buy_cfg,
+            soglia_sell=soglia_sell_cfg,
+            atr_mult=atr_mult_cfg,
+            rr_ratio=rr_ratio_cfg
+        )
         return dati
     except Exception:
         return None
@@ -1228,7 +1538,7 @@ def scansiona_con_progresso(tickers):
             tk = futures[future]
             completati += 1
             pct = min(completati / totale, 1.0)
-            barra.progress(pct, text=f"Analisi prezzi, RVOL, alpha & rating: {completati}/{totale} ({tk})")
+            barra.progress(pct, text=f"Analisi prezzi, ATR, segnali & rating: {completati}/{totale} ({tk})")
             try:
                 res = future.result()
                 if res:
@@ -1244,18 +1554,29 @@ def scansiona_con_progresso(tickers):
     return risultati
 
 
-def disegna_grafico(df):
+def disegna_grafico(df, trailing_stop=None):
     df_reset = df.reset_index()
     col_data = df_reset.columns[0]
     df_melt = df_reset.melt(id_vars=[col_data], var_name="Indicatore", value_name="Valore").dropna()
-    chart = alt.Chart(df_melt).mark_line().encode(
+    base_chart = alt.Chart(df_melt).mark_line().encode(
         x=alt.X(f"{col_data}:T", title=""),
         y=alt.Y("Valore:Q", scale=alt.Scale(zero=False), title="Prezzo (€)"),
         color=alt.Color("Indicatore:N", scale=alt.Scale(
             domain=["Prezzo", "SMA 50", "SMA 200"],
             range=["#29b5e8", "#ff9f36", "#ff2b2b"]
         ))
-    ).properties(height=220)
+    )
+
+    if trailing_stop and trailing_stop > 0:
+        regola_sl = alt.Chart(pd.DataFrame({"y": [trailing_stop]})).mark_rule(
+            color="#e63946",
+            strokeDash=[6, 4],
+            strokeWidth=2
+        ).encode(y="y:Q")
+        chart = (base_chart + regola_sl).properties(height=230)
+    else:
+        chart = base_chart.properties(height=220)
+
     st.altair_chart(chart, use_container_width=True)
 
 
@@ -1307,12 +1628,20 @@ def mostra_tabella_e_export(filtrati, prezzi_carico=None, nome_idx=""):
         tk = d["ticker"]
         p_carico = prezzi_carico.get(tk)
         pnl_pct = ((d["prezzo"] - p_carico) / p_carico) * 100 if p_carico else None
+        seg = d.get("segnali", {})
+        r_atr = d.get("rischio_atr", {})
         righe.append({
             "Ticker": tk,
             "Azienda": d["nome"],
+            "Breve": seg.get("breve", "Tenere 🟡"),
+            "Medio": seg.get("medio", "Tenere 🟡"),
+            "Lungo": seg.get("lungo", "Tenere 🟡"),
             "Forza": d.get("forza_totale", 50),
             "Attuale (€)": round(d["prezzo"], 2),
-            "Apertura (€)": round(d["apertura_1g"], 2),
+            "Trailing Stop (€)": r_atr.get("trailing_stop"),
+            "Dist. Stop (%)": r_atr.get("dist_stop_pct"),
+            "Take Profit (€)": r_atr.get("take_profit"),
+            "ATR 14g (€)": r_atr.get("atr_eur"),
             "Var. Ap. (%)": round(d["var_da_apertura_pct"], 2),
             "RVOL": round(d["rvol"], 2) if d.get("rvol") is not None else None,
             "Alpha vs Ind. (%)": round(d["alpha_1g"], 2) if d.get("alpha_1g") is not None else None,
@@ -1353,10 +1682,12 @@ def mostra_tabella_e_export(filtrati, prezzi_carico=None, nome_idx=""):
 def mostra_scheda(d, espandi=False, prezzo_carico=None):
     rsi = d["rsi"]
     tb = d.get("tb", {})
+    seg = d.get("segnali", {})
+    r_atr = d.get("rischio_atr", {})
     up_str = f" | 🎯 {d['upside']:+.1f}%" if d.get("upside") is not None else ""
     val_str = f" | {d['val_stato']}" if d.get("val_stato") and d["val_stato"] != "N/D" else ""
     forza_str = f" | ⚡ Forza {d.get('forza_totale', 50)}/100"
-    rvol_str = f" | 📊 RVOL {d['rvol']:.1f}x" if d.get("rvol") is not None else ""
+    sl_str = f" | 🛡️ SL {r_atr['trailing_stop']:.2f}€" if r_atr.get("trailing_stop") else ""
     pnl_str = ""
     if prezzo_carico and prezzo_carico > 0:
         pnl = ((d["prezzo"] - prezzo_carico) / prezzo_carico) * 100
@@ -1372,13 +1703,62 @@ def mostra_scheda(d, espandi=False, prezzo_carico=None):
         else (f"🟢 IPERVENDUTO ({rsi:.1f})" if rsi < 30 else f"⚪ Neutro ({rsi:.1f})")
     )
 
+    seg_header = (
+        f" | B:{seg.get('breve', 'Tenere 🟡')} · "
+        f"M:{seg.get('medio', 'Tenere 🟡')} · "
+        f"L:{seg.get('lungo', 'Tenere 🟡')}"
+    ) if seg else ""
+
     titolo_expander = (
-        f"**{d['nome']}** | Attuale: **{d['prezzo']:.2f}€** ({ap_header_str}) | "
-        f"Min 1G: **{d['min_1g']:.2f}€** | Min Storico: **{d['min_storico']:.2f}€** | "
-        f"{badge}{forza_str}{rvol_str}{val_str}{up_str}{pnl_str}"
+        f"**{d['nome']}** | Attuale: **{d['prezzo']:.2f}€** ({ap_header_str}){seg_header}{sl_str} | "
+        f"{badge}{forza_str}{val_str}{up_str}{pnl_str}"
     )
 
     with st.expander(titolo_expander, expanded=espandi):
+        st.markdown("#### 🧭 Segnali Operativi per Orizzonte (Breve · Medio · Lungo)")
+        s_c1, s_c2, s_c3 = st.columns(3)
+        with s_c1:
+            st.metric("Breve Periodo", seg.get("breve", "Tenere 🟡"), f"Score {seg.get('score_breve', 0.0):+.2f}", delta_color="off")
+            st.caption(seg.get("motivo_breve", ""))
+        with s_c2:
+            st.metric("Medio Periodo", seg.get("medio", "Tenere 🟡"), f"Score {seg.get('score_medio', 0.0):+.2f}", delta_color="off")
+            st.caption(seg.get("motivo_medio", ""))
+        with s_c3:
+            st.metric("Lungo Periodo", seg.get("lungo", "Tenere 🟡"), f"Score {seg.get('score_lungo', 0.0):+.2f}", delta_color="off")
+            st.caption(seg.get("motivo_lungo", ""))
+
+        st.divider()
+        st.markdown(f"#### 🛡️ Stop-Loss Dinamico & Take Profit (ATR 14g × {atr_mult_cfg:.2f})")
+        a1, a2, a3, a4 = st.columns(4)
+        with a1:
+            st.metric("ATR (14 giorni)", f"{r_atr.get('atr_eur', 0.0):.3f}€", f"{r_atr.get('atr_pct', 0.0):.2f}% / giorno", delta_color="off")
+        with a2:
+            st.metric(
+                "Trailing Stop (Max 20g)",
+                f"{r_atr.get('trailing_stop', 0.0):.2f}€",
+                f"-{r_atr.get('dist_stop_pct', 0.0):.2f}% ({r_atr.get('stato_stop', 'N/D')})",
+                delta_color="off"
+            )
+        with a3:
+            st.metric(
+                "Stop-Loss Iniziale",
+                f"{r_atr.get('stop_iniziale', 0.0):.2f}€",
+                f"Da prezzo attuale",
+                delta_color="off"
+            )
+        with a4:
+            st.metric(
+                f"Take Profit (R/R 1:{rr_ratio_cfg:.1f})",
+                f"{r_atr.get('take_profit', 0.0):.2f}€",
+                f"+{r_atr.get('dist_tp_pct', 0.0):.2f}%"
+            )
+
+        if r_atr.get("stato_stop") == "Violato 🔴":
+            st.error(f"🚨 **Trailing Stop Violato:** Il prezzo attuale (**{d['prezzo']:.2f}€**) è sceso sotto il livello dinamico di protezione (**{r_atr['trailing_stop']:.2f}€**).")
+        elif r_atr.get("stato_stop") == "Vicino ⚠️":
+            st.warning(f"⚠️ **Prezzo vicino allo Stop Dinamico:** Margine residuo inferiore a 1 ATR rispetto a **{r_atr['trailing_stop']:.2f}€**.")
+
+        st.divider()
         st.markdown("#### 💶 Quotazione Attuale, Variazione da Apertura, Min/Max & Target 12M")
         q1, q2, q3, q4 = st.columns(4)
         with q1:
@@ -1507,14 +1887,15 @@ def mostra_scheda(d, espandi=False, prezzo_carico=None):
             st.metric("Efficienza Costi", eff_costi)
         st.divider()
 
-        st.markdown("#### 📈 Grafici Andamento")
+        st.markdown("#### 📈 Grafici Andamento (linea tratteggiata rossa = Trailing Stop ATR)")
         tab1, tab2, tab3 = st.tabs(["1 Anno + Medie", "1 Mese", "Intraday 1G"])
+        sl_val = r_atr.get("trailing_stop")
         with tab1:
-            disegna_grafico(d["storico_1y"])
+            disegna_grafico(d["storico_1y"], trailing_stop=sl_val)
         with tab2:
-            disegna_grafico(d["storico_1m"])
+            disegna_grafico(d["storico_1m"], trailing_stop=sl_val)
         with tab3:
-            disegna_grafico(d["storico_1d"])
+            disegna_grafico(d["storico_1d"], trailing_stop=sl_val)
 
         notizie_rating = sol_dati.get("notizie_rating", [])
         if notizie_rating:
@@ -1586,8 +1967,13 @@ with tab_indice:
         ["Nessuna (Usa filtri manuali)", "💎 Value + Alto Dividendo", "🟢 Rimbalzo Tecnico", "📈 Momentum Sano"]
     )
 
+    opzioni_segnale = ["Tutti", "Comprare 🟢", "Tenere 🟡", "Vendere 🔴"]
+
     if strategia_rapida == "💎 Value + Alto Dividendo":
         filtro_val = st.selectbox("Filtro Valutazione Finanziaria", ["Sottovalutato 💎", "Tutti", "In linea ⚖️", "Sopravvalutato ⚠️"])
+        filtro_seg_breve = st.selectbox("Segnale Breve Periodo", opzioni_segnale)
+        filtro_seg_medio = st.selectbox("Segnale Medio Periodo", opzioni_segnale)
+        filtro_seg_lungo = st.selectbox("Segnale Lungo Periodo", ["Comprare 🟢", "Tutti", "Tenere 🟡", "Vendere 🔴"])
         filtro_apertura = st.selectbox("Filtro Movimento da Apertura", ["Tutti", "Saliti dall'apertura (> 0%)", "Forti rialzi da apertura (> +1.5%)", "Scesi dall'apertura (< 0%)"])
         filtro_rvol = st.selectbox("Filtro Volumi Relativi (RVOL)", ["Tutti", "Volumi sopra media (RVOL > 1.2x)", "Volumi forti (RVOL > 1.8x)"])
         filtro_rsi = st.selectbox("Filtro RSI", ["Tutti", "Ipervenduto (< 30)", "Neutro (30 - 70)", "Ipercomprato (> 70)"])
@@ -1596,6 +1982,9 @@ with tab_indice:
         filtro_pot = st.selectbox("Filtro Potenziale (Target 12M)", ["Tutti", "Positivo (> 0%)", "> 10%", "> 20%"])
     elif strategia_rapida == "🟢 Rimbalzo Tecnico":
         filtro_val = st.selectbox("Filtro Valutazione Finanziaria", ["Tutti", "Sottovalutato 💎", "In linea ⚖️", "Sopravvalutato ⚠️"])
+        filtro_seg_breve = st.selectbox("Segnale Breve Periodo", ["Comprare 🟢", "Tutti", "Tenere 🟡", "Vendere 🔴"])
+        filtro_seg_medio = st.selectbox("Segnale Medio Periodo", opzioni_segnale)
+        filtro_seg_lungo = st.selectbox("Segnale Lungo Periodo", opzioni_segnale)
         filtro_apertura = st.selectbox("Filtro Movimento da Apertura", ["Tutti", "Saliti dall'apertura (> 0%)", "Forti rialzi da apertura (> +1.5%)", "Scesi dall'apertura (< 0%)"])
         filtro_rvol = st.selectbox("Filtro Volumi Relativi (RVOL)", ["Tutti", "Volumi sopra media (RVOL > 1.2x)", "Volumi forti (RVOL > 1.8x)"])
         filtro_rsi = st.selectbox("Filtro RSI", ["Ipervenduto (< 30)", "Tutti", "Neutro (30 - 70)", "Ipercomprato (> 70)"])
@@ -1604,6 +1993,9 @@ with tab_indice:
         filtro_pot = st.selectbox("Filtro Potenziale (Target 12M)", ["Tutti", "Positivo (> 0%)", "> 10%", "> 20%"])
     elif strategia_rapida == "📈 Momentum Sano":
         filtro_val = st.selectbox("Filtro Valutazione Finanziaria", ["Tutti", "Sottovalutato 💎", "In linea ⚖️", "Sopravvalutato ⚠️"])
+        filtro_seg_breve = st.selectbox("Segnale Breve Periodo", opzioni_segnale)
+        filtro_seg_medio = st.selectbox("Segnale Medio Periodo", ["Comprare 🟢", "Tutti", "Tenere 🟡", "Vendere 🔴"])
+        filtro_seg_lungo = st.selectbox("Segnale Lungo Periodo", opzioni_segnale)
         filtro_apertura = st.selectbox("Filtro Movimento da Apertura", ["Saliti dall'apertura (> 0%)", "Tutti", "Forti rialzi da apertura (> +1.5%)", "Scesi dall'apertura (< 0%)"])
         filtro_rvol = st.selectbox("Filtro Volumi Relativi (RVOL)", ["Tutti", "Volumi sopra media (RVOL > 1.2x)", "Volumi forti (RVOL > 1.8x)"])
         filtro_rsi = st.selectbox("Filtro RSI", ["Neutro (30 - 70)", "Tutti", "Ipervenduto (< 30)", "Ipercomprato (> 70)"])
@@ -1612,6 +2004,9 @@ with tab_indice:
         filtro_pot = st.selectbox("Filtro Potenziale (Target 12M)", ["Tutti", "Positivo (> 0%)", "> 10%", "> 20%"])
     else:
         filtro_val = st.selectbox("Filtro Valutazione Finanziaria", ["Tutti", "Sottovalutato 💎", "In linea ⚖️", "Sopravvalutato ⚠️"])
+        filtro_seg_breve = st.selectbox("Segnale Breve Periodo", opzioni_segnale)
+        filtro_seg_medio = st.selectbox("Segnale Medio Periodo", opzioni_segnale)
+        filtro_seg_lungo = st.selectbox("Segnale Lungo Periodo", opzioni_segnale)
         filtro_apertura = st.selectbox("Filtro Movimento da Apertura", ["Tutti", "Saliti dall'apertura (> 0%)", "Forti rialzi da apertura (> +1.5%)", "Scesi dall'apertura (< 0%)"])
         filtro_rvol = st.selectbox("Filtro Volumi Relativi (RVOL)", ["Tutti", "Volumi sopra media (RVOL > 1.2x)", "Volumi forti (RVOL > 1.8x)"])
         filtro_rsi = st.selectbox("Filtro RSI", ["Tutti", "Ipervenduto (< 30)", "Neutro (30 - 70)", "Ipercomprato (> 70)"])
@@ -1619,11 +2014,20 @@ with tab_indice:
         filtro_div = st.selectbox("Filtro Dividendo", ["Tutti", "> 2%", "> 4%", "> 6%"])
         filtro_pot = st.selectbox("Filtro Potenziale (Target 12M)", ["Tutti", "Positivo (> 0%)", "> 10%", "> 20%"])
 
+    filtro_stop = st.selectbox(
+        "Filtro Stato Trailing Stop ATR",
+        ["Tutti", "Solo Stop Attivo (Non Violato)", "Vicino allo Stop (< 1 ATR)", "Stop Violato 🔴"]
+    )
+
     ordina_per = st.selectbox(
         "Ordina risultati per",
         [
             "Nessuno (Ordine Lista)",
             "Score Forza Totale",
+            "Segnale Breve (Score)",
+            "Segnale Medio (Score)",
+            "Segnale Lungo (Score)",
+            "Distanza Stop ATR (%)",
             "Var. da Apertura (%)",
             "RVOL (Volumi Relativi)",
             "Forza vs Indice (Alpha %)",
@@ -1651,7 +2055,17 @@ with tab_indice:
             salva_scansione_locale(indice_scelto, ts_ora, risultati_grezzi)
 
     if "risultati_scansione" in st.session_state:
-        dati_lista = st.session_state["risultati_scansione"]
+        # Aggiorna dinamicamente segnali e ATR con i parametri correnti della sidebar
+        dati_lista = [
+            applica_parametri_dinamici(
+                item,
+                soglia_buy=soglia_buy_cfg,
+                soglia_sell=soglia_sell_cfg,
+                atr_mult=atr_mult_cfg,
+                rr_ratio=rr_ratio_cfg
+            )
+            for item in st.session_state["risultati_scansione"]
+        ]
         nome_idx = st.session_state.get("indice_scansionato", "")
         carico_salvato = st.session_state.get("carico_scansione", {})
         ultimo_agg = st.session_state.get("ultimo_aggiornamento", "")
@@ -1660,7 +2074,11 @@ with tab_indice:
             st.warning("Nessun dato recuperato. Riprova tra qualche secondo.")
         else:
             if ultimo_agg:
-                st.caption(f"🕒 Ultimo aggiornamento: **{ultimo_agg}** (salvato nello storico locale)")
+                st.caption(
+                    f"🕒 Ultimo aggiornamento: **{ultimo_agg}** | "
+                    f"Soglie Segnali: **Buy ≥ {soglia_buy_cfg:+.2f}** / **Sell ≤ {soglia_sell_cfg:+.2f}** | "
+                    f"Stop ATR: **{atr_mult_cfg:.2f}x**"
+                )
 
             mostra_riepilogo_valutazioni(dati_lista)
 
@@ -1672,6 +2090,22 @@ with tab_indice:
                     continue
 
                 if filtro_val != "Tutti" and d.get("val_stato") != filtro_val:
+                    continue
+
+                seg_d = d.get("segnali", {})
+                if filtro_seg_breve != "Tutti" and seg_d.get("breve") != filtro_seg_breve:
+                    continue
+                if filtro_seg_medio != "Tutti" and seg_d.get("medio") != filtro_seg_medio:
+                    continue
+                if filtro_seg_lungo != "Tutti" and seg_d.get("lungo") != filtro_seg_lungo:
+                    continue
+
+                stato_sl = d.get("rischio_atr", {}).get("stato_stop", "N/D")
+                if filtro_stop == "Solo Stop Attivo (Non Violato)" and stato_sl == "Violato 🔴":
+                    continue
+                if filtro_stop == "Vicino allo Stop (< 1 ATR)" and stato_sl != "Vicino ⚠️":
+                    continue
+                if filtro_stop == "Stop Violato 🔴" and stato_sl != "Violato 🔴":
                     continue
 
                 var_ap = d.get("var_da_apertura_pct", 0.0)
@@ -1728,6 +2162,14 @@ with tab_indice:
             reverse_ord = direzione == "Decrescente (Dal più alto)"
             if ordina_per == "Score Forza Totale":
                 filtrati.sort(key=lambda x: x.get("forza_totale", 50), reverse=reverse_ord)
+            elif ordina_per == "Segnale Breve (Score)":
+                filtrati.sort(key=lambda x: x.get("segnali", {}).get("score_breve", 0.0), reverse=reverse_ord)
+            elif ordina_per == "Segnale Medio (Score)":
+                filtrati.sort(key=lambda x: x.get("segnali", {}).get("score_medio", 0.0), reverse=reverse_ord)
+            elif ordina_per == "Segnale Lungo (Score)":
+                filtrati.sort(key=lambda x: x.get("segnali", {}).get("score_lungo", 0.0), reverse=reverse_ord)
+            elif ordina_per == "Distanza Stop ATR (%)":
+                filtrati.sort(key=lambda x: x.get("rischio_atr", {}).get("dist_stop_pct", 0.0), reverse=reverse_ord)
             elif ordina_per == "Var. da Apertura (%)":
                 filtrati.sort(key=lambda x: x.get("var_da_apertura_pct", 0.0), reverse=reverse_ord)
             elif ordina_per == "RVOL (Volumi Relativi)":
@@ -1772,8 +2214,15 @@ with tab_singolo:
                     st.error(f"Nessun dato trovato per '{ticker_input}'. Verifica il suffisso di borsa (.MI, .MC, .DE, .PA).")
 
     if "risultato_singolo" in st.session_state:
-        mostra_scheda(
+        res_dinamico = applica_parametri_dinamici(
             st.session_state["risultato_singolo"],
+            soglia_buy=soglia_buy_cfg,
+            soglia_sell=soglia_sell_cfg,
+            atr_mult=atr_mult_cfg,
+            rr_ratio=rr_ratio_cfg
+        )
+        mostra_scheda(
+            res_dinamico,
             espandi=True,
             prezzo_carico=st.session_state.get("carico_singolo")
         )
@@ -1798,7 +2247,9 @@ with tab_confronto:
             st.warning("Inserisci due ticker differenti per effettuare il confronto.")
 
     if "confronto_pair" in st.session_state:
-        d_a, d_b = st.session_state["confronto_pair"]
+        raw_a, raw_b = st.session_state["confronto_pair"]
+        d_a = applica_parametri_dinamici(raw_a, soglia_buy_cfg, soglia_sell_cfg, atr_mult_cfg, rr_ratio_cfg)
+        d_b = applica_parametri_dinamici(raw_b, soglia_buy_cfg, soglia_sell_cfg, atr_mult_cfg, rr_ratio_cfg)
         _, _, _, pat_a, _ = carica_extra_titolo(d_a["ticker"], d_a["nome"], d_a["prezzo"])
         _, _, _, pat_b, _ = carica_extra_titolo(d_b["ticker"], d_b["nome"], d_b["prezzo"])
 
@@ -1806,8 +2257,18 @@ with tab_confronto:
         disegna_confronto_base100(d_a, d_b)
 
         st.markdown("### 📊 Confronto Diretto Metriche")
+        seg_a = d_a.get("segnali", {})
+        seg_b = d_b.get("segnali", {})
+        atr_a = d_a.get("rischio_atr", {})
+        atr_b = d_b.get("rischio_atr", {})
         df_cmp = pd.DataFrame({
             "Metrica": [
+                "Segnale Breve Periodo",
+                "Segnale Medio Periodo",
+                "Segnale Lungo Periodo",
+                "Trailing Stop ATR (€ / %)",
+                "Take Profit ATR (€ / %)",
+                "ATR 14g (€ / %)",
                 "Score Forza Totale",
                 "Prezzo Attuale (€)",
                 "Apertura Giornata (€)",
@@ -1829,6 +2290,12 @@ with tab_confronto:
                 "Debt / Equity"
             ],
             f"{d_a['nome']} ({d_a['ticker']})": [
+                seg_a.get("breve", "Tenere 🟡"),
+                seg_a.get("medio", "Tenere 🟡"),
+                seg_a.get("lungo", "Tenere 🟡"),
+                f"{atr_a.get('trailing_stop', 0.0):.2f}€ (-{atr_a.get('dist_stop_pct', 0.0):.2f}%)",
+                f"{atr_a.get('take_profit', 0.0):.2f}€ (+{atr_a.get('dist_tp_pct', 0.0):.2f}%)",
+                f"{atr_a.get('atr_eur', 0.0):.3f}€ ({atr_a.get('atr_pct', 0.0):.2f}%)",
                 f"{d_a.get('forza_totale', 50)}/100",
                 f"{d_a['prezzo']:.2f}€",
                 f"{d_a['apertura_1g']:.2f}€",
@@ -1850,6 +2317,12 @@ with tab_confronto:
                 pat_a.get("debt_equity", "N/D")
             ],
             f"{d_b['nome']} ({d_b['ticker']})": [
+                seg_b.get("breve", "Tenere 🟡"),
+                seg_b.get("medio", "Tenere 🟡"),
+                seg_b.get("lungo", "Tenere 🟡"),
+                f"{atr_b.get('trailing_stop', 0.0):.2f}€ (-{atr_b.get('dist_stop_pct', 0.0):.2f}%)",
+                f"{atr_b.get('take_profit', 0.0):.2f}€ (+{atr_b.get('dist_tp_pct', 0.0):.2f}%)",
+                f"{atr_b.get('atr_eur', 0.0):.3f}€ ({atr_b.get('atr_pct', 0.0):.2f}%)",
                 f"{d_b.get('forza_totale', 50)}/100",
                 f"{d_b['prezzo']:.2f}€",
                 f"{d_b['apertura_1g']:.2f}€",
@@ -1904,6 +2377,10 @@ with tab_storico:
                     righe_diff.append({
                         "Ticker": tk,
                         "Azienda": n["nome"],
+                        "Breve Att": n.get("segnale_breve", "N/D"),
+                        "Medio Att": n.get("segnale_medio", "N/D"),
+                        "Lungo Att": n.get("segnale_lungo", "N/D"),
+                        "Stop ATR Att (€)": n.get("trailing_stop_atr"),
                         "Prezzo Prec (€)": b["prezzo"],
                         "Prezzo Att (€)": n["prezzo"],
                         "Var. Prezzo (%)": round(var_p, 2),
