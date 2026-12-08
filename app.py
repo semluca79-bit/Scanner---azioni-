@@ -21,7 +21,7 @@ STORICO_FILE = "storico_scansioni.jsonl"
 
 st.set_page_config(page_title="Scanner Azioni EU Pro", page_icon="📈", layout="centered")
 st.title("📈 Scanner Azioni Europee Pro")
-st.caption("Analisi Tecnica, Supporti & Resistenze, Range Min/Max, Target Price, Bilancio, News, Confronto & Storico")
+st.caption("Prezzo Attuale, Var. da Apertura, Min/Max Giornaliero/Storico, Target 12M & Rating SoldiOnline, Bilancio & Storico")
 
 INDICI = {
     "Watchlist Personalizzata": [],
@@ -87,9 +87,9 @@ INDICI["Tutte le Blue Chip EU (Unico)"] = sorted(list(set(
 def get_http_session():
     sessione = requests.Session()
     sessione.headers.update({
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Accept": "application/json, text/javascript, */*; q=0.01",
-        "X-Requested-With": "XMLHttpRequest"
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
+        "Accept-Language": "it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7"
     })
     return sessione
 
@@ -105,6 +105,12 @@ def salva_scansione_locale(nome_indice, timestamp_str, risultati):
                 "ticker": d["ticker"],
                 "nome": d["nome"],
                 "prezzo": round(float(d["prezzo"]), 4),
+                "apertura_1g": round(float(d["apertura_1g"]), 4),
+                "var_da_apertura_pct": round(float(d["var_da_apertura_pct"]), 2),
+                "min_1g": round(float(d["min_1g"]), 4),
+                "max_1g": round(float(d["max_1g"]), 4),
+                "min_storico": round(float(d["min_storico"]), 4),
+                "max_storico": round(float(d["max_storico"]), 4),
                 "val_stato": d.get("val_stato", "N/D"),
                 "val_score": int(d.get("val_score", 0)),
                 "rsi": round(float(d["rsi"]), 2),
@@ -112,6 +118,7 @@ def salva_scansione_locale(nome_indice, timestamp_str, risultati):
                 "div_pct": round(float((d["div_yield"] or 0) * 100), 2),
                 "upside": round(float(d["upside"]), 2) if d.get("upside") is not None else None,
                 "target_12m": round(float(d["target_analisti"]), 2) if d.get("target_analisti") else None,
+                "fonte_target": d.get("fonte_target", "N/D")
             }
             for d in risultati
         ]
@@ -183,6 +190,13 @@ def link_teleborsa_rapido(ticker, nome_azienda=""):
     return f"https://www.google.com/search?q={query_google}"
 
 
+def link_soldionline_rapido(ticker, nome_azienda=""):
+    simbolo = ticker.split(".")[0].strip()
+    termine = nome_azienda.strip() if nome_azienda else simbolo
+    query_google = quote(f"site:soldionline.it {termine} {simbolo} raccomandazioni target price")
+    return f"https://www.google.com/search?q={query_google}"
+
+
 @st.cache_data(ttl=86400)
 def ottieni_teleborsa(ticker, nome_azienda=""):
     simbolo = ticker.split(".")[0].strip()
@@ -191,6 +205,7 @@ def ottieni_teleborsa(ticker, nome_azienda=""):
         resp = get_http_session().get(
             f"{dominio_tb}/Search/GetSearchResults",
             params={"term": simbolo},
+            headers={"X-Requested-With": "XMLHttpRequest", "Accept": "application/json"},
             timeout=2.5
         )
         if resp.status_code == 200:
@@ -203,6 +218,141 @@ def ottieni_teleborsa(ticker, nome_azienda=""):
     except Exception:
         pass
     return link_teleborsa_rapido(ticker, nome_azienda)
+
+
+def _pulisci_nome_ricerca(nome_azienda, ticker):
+    simbolo = ticker.split(".")[0].strip()
+    if not nome_azienda:
+        return simbolo
+    nome_pulito = re.sub(
+        r"\b(S\.?P\.?A\.?|N\.?V\.?|S\.?A\.?|S\.?E\.?|AG|PLC|INC|CORP|GROUP|HOLDING|HOLDINGS|INTESA SANPAOLO)\b",
+        lambda m: "Intesa Sanpaolo" if "INTESA" in m.group(0).upper() else "",
+        nome_azienda,
+        flags=re.IGNORECASE
+    )
+    nome_pulito = re.sub(r"[^a-zA-Z0-9\s\-']", " ", nome_pulito)
+    nome_pulito = re.sub(r"\s+", " ", nome_pulito).strip()
+    return nome_pulito if len(nome_pulito) >= 2 else simbolo
+
+
+def _estrai_target_da_testo_italiano(testo, prezzo_rif):
+    if not testo:
+        return []
+    pattern = re.compile(
+        r"(?:target\s*price|prezzo\s*obiettivo|valutazione|tp)[^0-9]{0,35}?(\d{1,4}[.,]\d{1,3})\s*(?:euro|€)?",
+        re.IGNORECASE
+    )
+    trovati = []
+    for m in pattern.finditer(testo):
+        try:
+            val = float(m.group(1).replace(",", "."))
+            if prezzo_rif and prezzo_rif > 0:
+                if 0.35 * prezzo_rif <= val <= 2.6 * prezzo_rif:
+                    trovati.append(val)
+            elif 0.1 <= val <= 5000:
+                trovati.append(val)
+        except ValueError:
+            continue
+    return trovati
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def recupera_soldionline_rating(ticker, nome_azienda="", prezzo_rif=None):
+    simbolo = ticker.split(".")[0].strip().upper()
+    nome_ricerca = _pulisci_nome_ricerca(nome_azienda, ticker)
+    url_fallback = link_soldionline_rapido(ticker, nome_azienda)
+
+    risultato = {
+        "target_sol": None,
+        "num_giudizi": 0,
+        "url_ricerca": url_fallback,
+        "notizie_rating": []
+    }
+
+    sessione = get_http_session()
+    candidati_articoli = []
+
+    query_terms = [nome_ricerca]
+    if simbolo not in nome_ricerca.upper():
+        query_terms.append(simbolo)
+
+    for q_term in query_terms:
+        try:
+            resp = sessione.get(
+                "https://www.soldionline.it/ricerca",
+                params={"q": f"{q_term} raccomandazioni target price"},
+                timeout=3.5
+            )
+            if resp.status_code == 200 and resp.text:
+                html = resp.text
+                links = re.findall(
+                    r'href="(https://www\.soldionline\.it/notizie/[^"]+)"[^>]*>(.*?)</a>',
+                    html,
+                    flags=re.IGNORECASE | re.DOTALL
+                )
+                for href, raw_title in links:
+                    titolo_pulito = re.sub(r"<[^>]+>", "", raw_title).strip()
+                    titolo_pulito = re.sub(r"\s+", " ", titolo_pulito)
+                    if len(titolo_pulito) > 15 and href not in [c["link"] for c in candidati_articoli]:
+                        candidati_articoli.append({"titolo": titolo_pulito, "link": href})
+                if candidati_articoli:
+                    risultato["url_ricerca"] = resp.url
+                    break
+        except Exception:
+            continue
+
+    if not candidati_articoli:
+        try:
+            rss_query = quote(f"site:soldionline.it/notizie {nome_ricerca} (raccomandazioni OR target price OR rating)")
+            resp_rss = sessione.get(
+                f"https://news.google.com/rss/search?q={rss_query}&hl=it&gl=IT&ceid=IT:it",
+                timeout=3.5
+            )
+            if resp_rss.status_code == 200 and "<item>" in resp_rss.text:
+                items = re.findall(r"<item>(.*?)</item>", resp_rss.text, flags=re.DOTALL)
+                for it in items[:6]:
+                    t_m = re.search(r"<title>(.*?)</title>", it, flags=re.DOTALL)
+                    l_m = re.search(r"<link>(.*?)</link>", it, flags=re.DOTALL)
+                    d_m = re.search(r"<pubDate>(.*?)</pubDate>", it, flags=re.DOTALL)
+                    if t_m and l_m:
+                        t_txt = re.sub(r"<!\[CDATA\[|\]\]>", "", t_m.group(1)).strip()
+                        t_txt = re.sub(r"\s*-\s*SoldiOnline.*$", "", t_txt, flags=re.IGNORECASE)
+                        l_txt = l_m.group(1).strip()
+                        pub_txt = d_m.group(1).strip()[:16] if d_m else ""
+                        candidati_articoli.append({
+                            "titolo": t_txt,
+                            "link": l_txt,
+                            "data": pub_txt
+                        })
+        except Exception:
+            pass
+
+    target_estratti = []
+    for art in candidati_articoli[:5]:
+        t_art = art["titolo"]
+        target_estratti.extend(_estrai_target_da_testo_italiano(t_art, prezzo_rif))
+
+        if "soldionline.it/notizie/" in art["link"] and len(target_estratti) < 3:
+            try:
+                r_art = sessione.get(art["link"], timeout=2.5)
+                if r_art.status_code == 200:
+                    testo_pag = re.sub(r"<[^>]+>", " ", r_art.text[:45000])
+                    testo_pag = re.sub(r"\s+", " ", testo_pag)
+                    target_estratti.extend(_estrai_target_da_testo_italiano(testo_pag, prezzo_rif))
+            except Exception:
+                pass
+
+        risultato["notizie_rating"].append({
+            "titolo": t_art,
+            "link": art["link"],
+            "data": art.get("data", "SoldiOnline")
+        })
+
+    if target_estratti:
+        risultato["target_sol"] = round(sum(target_estratti) / len(target_estratti), 2)
+        risultato["num_giudizi"] = len(target_estratti)
+
+    return risultato
 
 
 def formatta_euro_compatto(val):
@@ -294,6 +444,13 @@ def calcola_valutazione_finanziaria(pe, upside, debt_to_equity_pct=None, revenue
 def genera_lettura_titolo(d):
     spunti = []
     p = d["prezzo"]
+    ap_1g = d["apertura_1g"]
+    var_ap_pct = d["var_da_apertura_pct"]
+    var_ap_eur = d["var_da_apertura_eur"]
+    min_1g = d["min_1g"]
+    max_1g = d["max_1g"]
+    min_st = d["min_storico"]
+    max_st = d["max_storico"]
     rsi = d["rsi"]
     s50 = d["sma50"]
     s200 = d["sma200"]
@@ -302,13 +459,35 @@ def genera_lettura_titolo(d):
     div = d["div_yield"]
     tb = d.get("tb", {})
 
+    if ap_1g > 0:
+        if var_ap_pct > 0.05:
+            esito_ap = f"🟢 **Salito dall'apertura (+{var_ap_pct:.2f}% / +{var_ap_eur:.2f}€)**"
+        elif var_ap_pct < -0.05:
+            esito_ap = f"🔴 **Sceso dall'apertura ({var_ap_pct:.2f}% / {var_ap_eur:.2f}€)**"
+        else:
+            esito_ap = f"⚪ **Invariato rispetto all'apertura ({var_ap_pct:+.2f}%)**"
+        spunti.append(f"{esito_ap} — Apertura: **{ap_1g:.2f}€** → Attuale: **{p:.2f}€**.")
+
+    if min_1g > 0 and max_1g > min_1g:
+        pos_1g = ((p - min_1g) / (max_1g - min_1g)) * 100
+        spunti.append(
+            f"📍 **Range Giornata:** Min **{min_1g:.2f}€** | Max **{max_1g:.2f}€** (posizione nel range odierno: {pos_1g:.0f}%)."
+        )
+
+    if min_st > 0 and max_st > min_st:
+        dist_min_st = ((p - min_st) / min_st) * 100
+        dist_max_st = ((p - max_st) / max_st) * 100
+        spunti.append(
+            f"🏛️ **Storico Assoluto:** Min **{min_st:.2f}€** ({dist_min_st:+.1f}%) | Max **{max_st:.2f}€** ({dist_max_st:+.1f}%)."
+        )
+
     if d.get("val_stato") and d["val_stato"] != "N/D":
         spunti.append(f"🏦 **Valutazione Finanziaria:** **{d['val_stato']}** — {d.get('val_motivo', '')}")
     if tb.get("trend_breve") != "N/D" or tb.get("trend_medio") != "N/D":
         spunti.append(f"📡 **Quadro Tecnico:** Breve *{tb.get('trend_breve')}* | Medio *{tb.get('trend_medio')}*.")
     if d.get("upside") is not None:
-        tipo_t = "Target Stimato (12M)" if d.get("target_stimato") else "Target Analisti (12M)"
-        spunti.append(f"🎯 **{tipo_t}:** {d['target_analisti']:.2f}€ ({d['upside']:+.1f}% rispetto al prezzo attuale).")
+        fonte_t = d.get("fonte_target", "Analisti 12M")
+        spunti.append(f"🎯 **Target 12M ({fonte_t}):** **{d['target_analisti']:.2f}€** ({d['upside']:+.1f}% rispetto al prezzo attuale).")
 
     if rsi < 30 and macd:
         spunti.append("🟢 **Possibile Rimbalzo:** Ipervenduto con MACD in girata rialzista.")
@@ -379,7 +558,7 @@ def leggi_info_con_retry(az, tentativi=2):
 
 
 @st.cache_data(ttl=3600)
-def carica_extra_titolo(ticker):
+def carica_extra_titolo(ticker, nome_azienda="", prezzo_rif=None):
     az = yf.Ticker(ticker)
 
     eff_costi = "N/D"
@@ -532,7 +711,8 @@ def carica_extra_titolo(ticker):
     except Exception:
         pass
 
-    return eff_costi, crescita_div, news_list, patrimonio
+    sol_dati = recupera_soldionline_rating(ticker, nome_azienda, prezzo_rif)
+    return eff_costi, crescita_div, news_list, patrimonio, sol_dati
 
 
 def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, usa_pausa=False):
@@ -555,7 +735,12 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, usa_paus
 
         s2y = calcola_tecnici(s_full.tail(504).copy())
         ult = s2y.iloc[-1]
+        prec = s2y.iloc[-2] if len(s2y) >= 2 else ult
         prezzo_att = float(ult["Close"])
+        chiusura_prec = float(prec["Close"])
+        var_1g_pct = ((prezzo_att - chiusura_prec) / chiusura_prec) * 100 if chiusura_prec > 0 else 0.0
+
+        apertura_1g = float(ult["Open"]) if ("Open" in ult and pd.notna(ult["Open"]) and float(ult["Open"]) > 0) else chiusura_prec
 
         s1d_raw = intraday_pre if intraday_pre is not None else az.history(period="1d", interval="15m")
         if s1d_raw is not None and not s1d_raw.empty:
@@ -563,8 +748,13 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, usa_paus
                 s1d_raw.columns = s1d_raw.columns.get_level_values(0)
             if {"Low", "High", "Close"}.issubset(s1d_raw.columns):
                 s1d_clean = s1d_raw.dropna(subset=["Close"])
-                min_1g = float(s1d_clean["Low"].min()) if not s1d_clean.empty else float(ult["Low"])
-                max_1g = float(s1d_clean["High"].max()) if not s1d_clean.empty else float(ult["High"])
+                if not s1d_clean.empty:
+                    min_1g = float(s1d_clean["Low"].min())
+                    max_1g = float(s1d_clean["High"].max())
+                    if "Open" in s1d_clean.columns and pd.notna(s1d_clean["Open"].iloc[0]) and float(s1d_clean["Open"].iloc[0]) > 0:
+                        apertura_1g = float(s1d_clean["Open"].iloc[0])
+                else:
+                    min_1g, max_1g = float(ult["Low"]), float(ult["High"])
                 s1d = s1d_clean[["Close"]].rename(columns={"Close": "Prezzo"})
             else:
                 min_1g, max_1g = float(ult["Low"]), float(ult["High"])
@@ -572,6 +762,12 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, usa_paus
         else:
             min_1g, max_1g = float(ult["Low"]), float(ult["High"])
             s1d = s2y.tail(2)[["Close"]].rename(columns={"Close": "Prezzo"})
+
+        min_1g = min(min_1g, prezzo_att, apertura_1g)
+        max_1g = max(max_1g, prezzo_att, apertura_1g)
+
+        var_da_apertura_eur = prezzo_att - apertura_1g
+        var_da_apertura_pct = ((prezzo_att - apertura_1g) / apertura_1g) * 100 if apertura_1g > 0 else 0.0
 
         ult_1m = s2y.tail(22)
         min_1m, max_1m = float(ult_1m["Low"].min()), float(ult_1m["High"].max())
@@ -583,9 +779,12 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, usa_paus
         s1m = ult_1m[["Close", "SMA 50", "SMA 200"]].rename(columns={"Close": "Prezzo"})
 
         info = leggi_info_con_retry(az, tentativi=2)
+        nome_az = info.get("shortName") or info.get("longName") or ticker
 
         min_storico = float(info.get("allTimeLow") or s2y["Low"].min())
         max_storico = float(info.get("allTimeHigh") or s2y["High"].max())
+        min_storico = min(min_storico, min_1g)
+        max_storico = max(max_storico, max_1g)
 
         pe = info.get("trailingPE") or info.get("forwardPE")
         if not pe or pe <= 0:
@@ -620,26 +819,39 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, usa_paus
             except Exception:
                 pass
 
-        target_analisti = info.get("targetMeanPrice") or info.get("targetMedianPrice")
+        sol_info = recupera_soldionline_rating(ticker, nome_az, prezzo_att)
+        target_sol = sol_info.get("target_sol")
 
-        if not target_analisti:
+        target_consensus = info.get("targetMeanPrice") or info.get("targetMedianPrice")
+        if not target_consensus:
             try:
                 apt = az.analyst_price_targets
                 if isinstance(apt, dict):
-                    target_analisti = apt.get("mean") or apt.get("median")
+                    target_consensus = apt.get("mean") or apt.get("median")
                 elif apt is not None and not apt.empty:
                     if "mean" in apt:
-                        target_analisti = float(apt["mean"])
+                        target_consensus = float(apt["mean"])
                     elif "median" in apt:
-                        target_analisti = float(apt["median"])
+                        target_consensus = float(apt["median"])
             except Exception:
                 pass
 
+        target_analisti = None
+        fonte_target = "N/D"
         target_stimato = False
-        if not target_analisti:
+
+        if target_sol:
+            target_analisti = float(target_sol)
+            n_g = sol_info.get("num_giudizi", 1)
+            fonte_target = f"SoldiOnline ({n_g} rating)" if n_g > 1 else "SoldiOnline Rating"
+        elif target_consensus:
+            target_analisti = float(target_consensus)
+            fonte_target = "Consensus Analisti"
+        else:
             f_eps = info.get("forwardEps")
             if f_eps and f_eps > 0 and pe and 4 <= pe <= 35:
                 target_analisti = float(f_eps) * float(pe)
+                fonte_target = "Stima Fondamentale"
                 target_stimato = True
 
         upside = ((target_analisti - prezzo_att) / prezzo_att) * 100 if (target_analisti and prezzo_att > 0) else None
@@ -668,8 +880,6 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, usa_paus
         sma50_val = float(ult["SMA 50"]) if pd.notna(ult["SMA 50"]) else sma20
         trend_medio = "Rialzista 🟢" if prezzo_att > sma50_val else "Ribassista 🔴"
 
-        nome_az = info.get("shortName") or info.get("longName") or ticker
-
         tb_dati = {
             "s1": f"{s1_val:.2f}€",
             "s2": f"{s2_val:.2f}€",
@@ -685,6 +895,10 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, usa_paus
             "ticker": ticker,
             "nome": nome_az,
             "prezzo": prezzo_att,
+            "apertura_1g": apertura_1g,
+            "var_da_apertura_eur": var_da_apertura_eur,
+            "var_da_apertura_pct": var_da_apertura_pct,
+            "var_1g_pct": var_1g_pct,
             "min_1g": min_1g,
             "max_1g": max_1g,
             "min_1m": min_1m,
@@ -700,7 +914,11 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, usa_paus
             "pe": pe,
             "div_yield": div_y,
             "target_analisti": target_analisti,
+            "target_sol": target_sol,
+            "target_consensus": target_consensus,
+            "fonte_target": fonte_target,
             "target_stimato": target_stimato,
+            "url_soldionline": sol_info.get("url_ricerca"),
             "upside": upside,
             "crescita_ricavi": ricavi_gr,
             "de_pct": de_pct,
@@ -778,7 +996,7 @@ def scansiona_con_progresso(tickers):
             tk = futures[future]
             completati += 1
             pct = min(completati / totale, 1.0)
-            barra.progress(pct, text=f"Analisi fondamentali & tecnici: {completati}/{totale} ({tk})")
+            barra.progress(pct, text=f"Analisi prezzi, apertura, rating SoldiOnline & tecnici: {completati}/{totale} ({tk})")
             try:
                 res = future.result()
                 if res:
@@ -860,22 +1078,30 @@ def mostra_tabella_e_export(filtrati, prezzi_carico=None, nome_idx=""):
         righe.append({
             "Ticker": tk,
             "Azienda": d["nome"],
-            "Prezzo (€)": round(d["prezzo"], 2),
+            "Attuale (€)": round(d["prezzo"], 2),
+            "Apertura (€)": round(d["apertura_1g"], 2),
+            "Var. Apertura (%)": round(d["var_da_apertura_pct"], 2),
+            "Var. Apertura (€)": round(d["var_da_apertura_eur"], 3),
+            "Min 1G (€)": round(d["min_1g"], 2),
+            "Max 1G (€)": round(d["max_1g"], 2),
+            "Min Storico (€)": round(d["min_storico"], 2),
+            "Max Storico (€)": round(d["max_storico"], 2),
             "Carico (€)": round(p_carico, 2) if p_carico else None,
             "P&L (%)": round(pnl_pct, 1) if pnl_pct is not None else None,
+            "Target 12M (€)": round(d["target_analisti"], 2) if d.get("target_analisti") else None,
+            "Upside 12M (%)": round(d["upside"], 1) if d.get("upside") is not None else None,
+            "Fonte Target": d.get("fonte_target", "N/D"),
             "Valutazione": d.get("val_stato", "N/D"),
-            "Score": d.get("val_score", 0),
             "RSI": round(d["rsi"], 1),
             "P/E": round(d["pe"], 1) if d.get("pe") else None,
             "Dividendo (%)": round((d["div_yield"] or 0) * 100, 2),
-            "Target 12M (%)": round(d["upside"], 1) if d.get("upside") is not None else None,
         })
 
     df_tab = pd.DataFrame(righe)
     if not prezzi_carico:
         df_tab = df_tab.drop(columns=["Carico (€)", "P&L (%)"])
 
-    st.markdown("### 📋 Tabella Riepilogativa")
+    st.markdown("### 📋 Tabella Riepilogativa (Attuale, Var. Apertura, Min Giorno, Storico & Target 12M)")
     st.dataframe(df_tab, use_container_width=True, hide_index=True)
 
     csv_bytes = df_tab.to_csv(index=False).encode("utf-8")
@@ -899,13 +1125,40 @@ def mostra_scheda(d, espandi=False, prezzo_carico=None):
         pnl = ((d["prezzo"] - prezzo_carico) / prezzo_carico) * 100
         pnl_str = f" | 💼 P&L {pnl:+.1f}%"
 
+    var_ap_pct = d.get("var_da_apertura_pct", 0.0)
+    icona_ap = "📈" if var_ap_pct > 0.05 else ("📉" if var_ap_pct < -0.05 else "➖")
+    ap_header_str = f"{icona_ap} Da ap.: **{var_ap_pct:+.2f}%**"
+
     badge = (
         f"🔴 IPERCOMPRATO ({rsi:.1f})"
         if rsi > 70
         else (f"🟢 IPERVENDUTO ({rsi:.1f})" if rsi < 30 else f"⚪ Neutro ({rsi:.1f})")
     )
 
-    with st.expander(f"**{d['nome']}** ({d['prezzo']:.2f}€) | {badge}{val_str}{up_str}{pnl_str}", expanded=espandi):
+    titolo_expander = (
+        f"**{d['nome']}** | Attuale: **{d['prezzo']:.2f}€** ({ap_header_str}) | "
+        f"Min 1G: **{d['min_1g']:.2f}€** | Min Storico: **{d['min_storico']:.2f}€** | {badge}{val_str}{up_str}{pnl_str}"
+    )
+
+    with st.expander(titolo_expander, expanded=espandi):
+        st.markdown("#### 💶 Quotazione Attuale, Variazione da Apertura, Min/Max & Target 12M")
+        q1, q2, q3, q4 = st.columns(4)
+        with q1:
+            st.metric("Valore Attuale", f"{d['prezzo']:.2f}€", f"{d.get('var_1g_pct', 0.0):+.2f}% vs ieri")
+        with q2:
+            st.metric(
+                "Da Apertura Borsa",
+                f"{var_ap_pct:+.2f}%",
+                f"{d.get('var_da_apertura_eur', 0.0):+.2f}€ (Ap: {d['apertura_1g']:.2f}€)"
+            )
+        with q3:
+            dist_min_1g = ((d["prezzo"] - d["min_1g"]) / d["min_1g"]) * 100 if d["min_1g"] > 0 else 0.0
+            st.metric("Minimo Giornata", f"{d['min_1g']:.2f}€", f"{dist_min_1g:+.2f}% dal min", delta_color="off")
+        with q4:
+            val_12m = f"{d['target_analisti']:.2f}€" if d.get("target_analisti") else "N/D"
+            delta_12m = f"{d['upside']:+.1f}%" if d.get("upside") is not None else None
+            st.metric(f"Target 12M ({d.get('fonte_target', 'N/D')})", val_12m, delta=delta_12m)
+
         if prezzo_carico and prezzo_carico > 0:
             pnl_val = d["prezzo"] - prezzo_carico
             pnl_pct = (pnl_val / prezzo_carico) * 100
@@ -915,12 +1168,17 @@ def mostra_scheda(d, espandi=False, prezzo_carico=None):
         for s in d["lettura"]:
             st.markdown(f"- {s}")
 
-        url_tb = ottieni_teleborsa(d["ticker"], d["nome"]) if espandi else tb.get("url")
-        if url_tb:
-            st.markdown(f"🔗 [Apri Commento dell'Esperto su Teleborsa]({url_tb})")
+        c_link1, c_link2 = st.columns(2)
+        with c_link1:
+            url_sol = d.get("url_soldionline") or link_soldionline_rapido(d["ticker"], d["nome"])
+            st.markdown(f"📰 [Notizie Rating & Target su SoldiOnline]({url_sol})")
+        with c_link2:
+            url_tb = ottieni_teleborsa(d["ticker"], d["nome"]) if espandi else tb.get("url")
+            if url_tb:
+                st.markdown(f"🔗 [Commento dell'Esperto su Teleborsa]({url_tb})")
         st.divider()
 
-        st.markdown("#### 📏 Range Prezzo (Min / Max)")
+        st.markdown("#### 📏 Dettaglio Completo Range Prezzo (Min / Max)")
         m1, m2, m3, m4 = st.columns(4)
         with m1:
             st.metric("Max / Min 1G", f"{d['max_1g']:.2f}€", f"Min: {d['min_1g']:.2f}€", delta_color="off")
@@ -932,7 +1190,7 @@ def mostra_scheda(d, espandi=False, prezzo_carico=None):
             st.metric("Max / Min Storico", f"{d['max_storico']:.2f}€", f"Min: {d['min_storico']:.2f}€", delta_color="off")
         st.divider()
 
-        st.markdown("#### 🎯 Livelli Tecnici & Target Price")
+        st.markdown("#### 🎯 Livelli Tecnici & Confronto Target Price")
         l1, l2, l3 = st.columns(3)
         with l1:
             st.metric("Supporto 1 (Breve)", tb.get("s1", "N/D"))
@@ -942,10 +1200,9 @@ def mostra_scheda(d, espandi=False, prezzo_carico=None):
             st.metric("Resistenza 2 (Medio)", tb.get("r2", "N/D"))
         with l3:
             st.metric("Target Tecnico Breve", tb.get("target_tb", "N/D"))
-            label_12m = "Target Stimato 12M" if d.get("target_stimato") else "Target Analisti 12M"
-            val_12m = f"{d['target_analisti']:.2f}€" if d.get("target_analisti") else "N/D"
-            delta_12m = f"{d['upside']:+.1f}%" if d.get("upside") is not None else None
-            st.metric(label_12m, val_12m, delta=delta_12m)
+            t_sol_str = f"{d['target_sol']:.2f}€" if d.get("target_sol") else "N/D"
+            t_cons_str = f"{d['target_consensus']:.2f}€" if d.get("target_consensus") else "N/D"
+            st.metric("Target SoldiOnline / Consensus", f"{t_sol_str} / {t_cons_str}")
 
         st.caption(
             f"**Trend Tecnico:** Breve periodo (20g): {tb.get('trend_breve', 'N/D')} | "
@@ -953,7 +1210,9 @@ def mostra_scheda(d, espandi=False, prezzo_carico=None):
         )
         st.divider()
 
-        eff_costi, crescita_div, news_list, patrimonio = carica_extra_titolo(d["ticker"])
+        eff_costi, crescita_div, news_list, patrimonio, sol_dati = carica_extra_titolo(
+            d["ticker"], d["nome"], d["prezzo"]
+        )
 
         st.markdown("#### 🏦 Capitale, Debito & Investimenti")
         p1, p2, p3, p4 = st.columns(4)
@@ -1001,9 +1260,16 @@ def mostra_scheda(d, espandi=False, prezzo_carico=None):
         with tab3:
             disegna_grafico(d["storico_1d"])
 
+        notizie_rating = sol_dati.get("notizie_rating", [])
+        if notizie_rating:
+            st.divider()
+            st.markdown("#### 🎯 Rating Analisti & Raccomandazioni (SoldiOnline)")
+            for nr in notizie_rating:
+                st.markdown(f"- [{nr['titolo']}]({nr['link']}) *({nr['data']})*")
+
         if news_list:
             st.divider()
-            st.markdown("#### 📰 Ultime News")
+            st.markdown("#### 📰 Ultime News Finanziarie")
             for n in news_list:
                 st.markdown(f"- [{n['titolo']}]({n['link']}) *({n['editore']})*")
 
@@ -1066,24 +1332,28 @@ with tab_indice:
 
     if strategia_rapida == "💎 Value + Alto Dividendo":
         filtro_val = st.selectbox("Filtro Valutazione Finanziaria", ["Sottovalutato 💎", "Tutti", "In linea ⚖️", "Sopravvalutato ⚠️"])
+        filtro_apertura = st.selectbox("Filtro Movimento da Apertura", ["Tutti", "Saliti dall'apertura (> 0%)", "Forti rialzi da apertura (> +1.5%)", "Scesi dall'apertura (< 0%)"])
         filtro_rsi = st.selectbox("Filtro RSI", ["Tutti", "Ipervenduto (< 30)", "Neutro (30 - 70)", "Ipercomprato (> 70)"])
         filtro_trend = st.selectbox("Filtro Trend", ["Tutti", "Rialzista (Prezzo > SMA 50)", "Golden Cross (Prezzo > SMA 50 > SMA 200)", "Ribassista (Prezzo < SMA 50)"])
         filtro_div = st.selectbox("Filtro Dividendo", ["> 4%", "Tutti", "> 2%", "> 6%"])
         filtro_pot = st.selectbox("Filtro Potenziale (Target 12M)", ["Tutti", "Positivo (> 0%)", "> 10%", "> 20%"])
     elif strategia_rapida == "🟢 Rimbalzo Tecnico":
         filtro_val = st.selectbox("Filtro Valutazione Finanziaria", ["Tutti", "Sottovalutato 💎", "In linea ⚖️", "Sopravvalutato ⚠️"])
+        filtro_apertura = st.selectbox("Filtro Movimento da Apertura", ["Tutti", "Saliti dall'apertura (> 0%)", "Forti rialzi da apertura (> +1.5%)", "Scesi dall'apertura (< 0%)"])
         filtro_rsi = st.selectbox("Filtro RSI", ["Ipervenduto (< 30)", "Tutti", "Neutro (30 - 70)", "Ipercomprato (> 70)"])
         filtro_trend = st.selectbox("Filtro Trend", ["Tutti", "Rialzista (Prezzo > SMA 50)", "Golden Cross (Prezzo > SMA 50 > SMA 200)", "Ribassista (Prezzo < SMA 50)"])
         filtro_div = st.selectbox("Filtro Dividendo", ["Tutti", "> 2%", "> 4%", "> 6%"])
         filtro_pot = st.selectbox("Filtro Potenziale (Target 12M)", ["Tutti", "Positivo (> 0%)", "> 10%", "> 20%"])
     elif strategia_rapida == "📈 Momentum Sano":
         filtro_val = st.selectbox("Filtro Valutazione Finanziaria", ["Tutti", "Sottovalutato 💎", "In linea ⚖️", "Sopravvalutato ⚠️"])
+        filtro_apertura = st.selectbox("Filtro Movimento da Apertura", ["Saliti dall'apertura (> 0%)", "Tutti", "Forti rialzi da apertura (> +1.5%)", "Scesi dall'apertura (< 0%)"])
         filtro_rsi = st.selectbox("Filtro RSI", ["Neutro (30 - 70)", "Tutti", "Ipervenduto (< 30)", "Ipercomprato (> 70)"])
         filtro_trend = st.selectbox("Filtro Trend", ["Golden Cross (Prezzo > SMA 50 > SMA 200)", "Tutti", "Rialzista (Prezzo > SMA 50)", "Ribassista (Prezzo < SMA 50)"])
         filtro_div = st.selectbox("Filtro Dividendo", ["Tutti", "> 2%", "> 4%", "> 6%"])
         filtro_pot = st.selectbox("Filtro Potenziale (Target 12M)", ["Tutti", "Positivo (> 0%)", "> 10%", "> 20%"])
     else:
         filtro_val = st.selectbox("Filtro Valutazione Finanziaria", ["Tutti", "Sottovalutato 💎", "In linea ⚖️", "Sopravvalutato ⚠️"])
+        filtro_apertura = st.selectbox("Filtro Movimento da Apertura", ["Tutti", "Saliti dall'apertura (> 0%)", "Forti rialzi da apertura (> +1.5%)", "Scesi dall'apertura (< 0%)"])
         filtro_rsi = st.selectbox("Filtro RSI", ["Tutti", "Ipervenduto (< 30)", "Neutro (30 - 70)", "Ipercomprato (> 70)"])
         filtro_trend = st.selectbox("Filtro Trend", ["Tutti", "Rialzista (Prezzo > SMA 50)", "Golden Cross (Prezzo > SMA 50 > SMA 200)", "Ribassista (Prezzo < SMA 50)"])
         filtro_div = st.selectbox("Filtro Dividendo", ["Tutti", "> 2%", "> 4%", "> 6%"])
@@ -1091,7 +1361,7 @@ with tab_indice:
 
     ordina_per = st.selectbox(
         "Ordina risultati per",
-        ["Nessuno (Ordine Lista)", "Valutazione (Score)", "P&L (%)", "RSI", "Potenziale Target 12M (%)", "Dividendo (%)", "P/E Ratio", "Prezzo"]
+        ["Nessuno (Ordine Lista)", "Var. da Apertura (%)", "Valutazione (Score)", "P&L (%)", "RSI", "Potenziale Target 12M (%)", "Dividendo (%)", "P/E Ratio", "Prezzo"]
     )
     direzione = st.selectbox("Direzione ordinamento", ["Crescente (Dal più basso)", "Decrescente (Dal più alto)"])
 
@@ -1130,6 +1400,15 @@ with tab_indice:
 
                 if filtro_val != "Tutti" and d.get("val_stato") != filtro_val:
                     continue
+
+                var_ap = d.get("var_da_apertura_pct", 0.0)
+                if filtro_apertura == "Saliti dall'apertura (> 0%)" and var_ap <= 0:
+                    continue
+                if filtro_apertura == "Forti rialzi da apertura (> +1.5%)" and var_ap <= 1.5:
+                    continue
+                if filtro_apertura == "Scesi dall'apertura (< 0%)" and var_ap >= 0:
+                    continue
+
                 if filtro_rsi == "Ipervenduto (< 30)" and d["rsi"] >= 30:
                     continue
                 if filtro_rsi == "Neutro (30 - 70)" and not (30 <= d["rsi"] <= 70):
@@ -1168,7 +1447,9 @@ with tab_indice:
                 return ((item["prezzo"] - pc) / pc) * 100 if pc else None
 
             reverse_ord = direzione == "Decrescente (Dal più alto)"
-            if ordina_per == "Valutazione (Score)":
+            if ordina_per == "Var. da Apertura (%)":
+                filtrati.sort(key=lambda x: x.get("var_da_apertura_pct", 0.0), reverse=reverse_ord)
+            elif ordina_per == "Valutazione (Score)":
                 filtrati.sort(key=lambda x: x.get("val_score", 0), reverse=reverse_ord)
             elif ordina_per == "P&L (%)":
                 filtrati.sort(
@@ -1233,8 +1514,8 @@ with tab_confronto:
 
     if "confronto_pair" in st.session_state:
         d_a, d_b = st.session_state["confronto_pair"]
-        _, _, _, pat_a = carica_extra_titolo(d_a["ticker"])
-        _, _, _, pat_b = carica_extra_titolo(d_b["ticker"])
+        _, _, _, pat_a, _ = carica_extra_titolo(d_a["ticker"], d_a["nome"], d_a["prezzo"])
+        _, _, _, pat_b, _ = carica_extra_titolo(d_b["ticker"], d_b["nome"], d_b["prezzo"])
 
         st.markdown("### 📈 Performance Relativa a 1 Anno (Base 100)")
         disegna_confronto_base100(d_a, d_b)
@@ -1243,9 +1524,16 @@ with tab_confronto:
         df_cmp = pd.DataFrame({
             "Metrica": [
                 "Prezzo Attuale (€)",
+                "Apertura Giornata (€)",
+                "Var. da Apertura (% / €)",
+                "Minimo Giornata (€)",
+                "Massimo Giornata (€)",
+                "Minimo Storico (€)",
+                "Massimo Storico (€)",
                 "Valutazione",
                 "Score Valutazione",
                 "Target 12M (€)",
+                "Fonte Target 12M",
                 "Potenziale Upside (%)",
                 "P/E Ratio",
                 "Dividendo (%)",
@@ -1254,9 +1542,16 @@ with tab_confronto:
             ],
             f"{d_a['nome']} ({d_a['ticker']})": [
                 f"{d_a['prezzo']:.2f}€",
+                f"{d_a['apertura_1g']:.2f}€",
+                f"{d_a['var_da_apertura_pct']:+.2f}% ({d_a['var_da_apertura_eur']:+.2f}€)",
+                f"{d_a['min_1g']:.2f}€",
+                f"{d_a['max_1g']:.2f}€",
+                f"{d_a['min_storico']:.2f}€",
+                f"{d_a['max_storico']:.2f}€",
                 d_a.get("val_stato", "N/D"),
                 d_a.get("val_score", 0),
                 f"{d_a['target_analisti']:.2f}€" if d_a.get("target_analisti") else "N/D",
+                d_a.get("fonte_target", "N/D"),
                 f"{d_a['upside']:+.1f}%" if d_a.get("upside") is not None else "N/D",
                 f"{d_a['pe']:.1f}x" if d_a.get("pe") else "N/D",
                 f"{(d_a['div_yield'] or 0) * 100:.2f}%",
@@ -1265,9 +1560,16 @@ with tab_confronto:
             ],
             f"{d_b['nome']} ({d_b['ticker']})": [
                 f"{d_b['prezzo']:.2f}€",
+                f"{d_b['apertura_1g']:.2f}€",
+                f"{d_b['var_da_apertura_pct']:+.2f}% ({d_b['var_da_apertura_eur']:+.2f}€)",
+                f"{d_b['min_1g']:.2f}€",
+                f"{d_b['max_1g']:.2f}€",
+                f"{d_b['min_storico']:.2f}€",
+                f"{d_b['max_storico']:.2f}€",
                 d_b.get("val_stato", "N/D"),
                 d_b.get("val_score", 0),
                 f"{d_b['target_analisti']:.2f}€" if d_b.get("target_analisti") else "N/D",
+                d_b.get("fonte_target", "N/D"),
                 f"{d_b['upside']:+.1f}%" if d_b.get("upside") is not None else "N/D",
                 f"{d_b['pe']:.1f}x" if d_b.get("pe") else "N/D",
                 f"{(d_b['div_yield'] or 0) * 100:.2f}%",
@@ -1311,6 +1613,9 @@ with tab_storico:
                         "Prezzo Prec (€)": b["prezzo"],
                         "Prezzo Att (€)": n["prezzo"],
                         "Var. Prezzo (%)": round(var_p, 2),
+                        "Var. Apertura Att (%)": n.get("var_da_apertura_pct"),
+                        "Min 1G Att (€)": n.get("min_1g"),
+                        "Min Storico (€)": n.get("min_storico"),
                         "Val. Prec": b.get("val_stato", "N/D"),
                         "Val. Att": n.get("val_stato", "N/D"),
                         "Δ Score": var_score,
