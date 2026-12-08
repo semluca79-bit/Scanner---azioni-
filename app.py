@@ -3,6 +3,7 @@ import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
 from urllib.parse import quote
 
 import altair as alt
@@ -21,7 +22,7 @@ STORICO_FILE = "storico_scansioni.jsonl"
 
 st.set_page_config(page_title="Scanner Azioni EU Pro", page_icon="📈", layout="centered")
 st.title("📈 Scanner Azioni Europee Pro")
-st.caption("Prezzo Attuale, Var. da Apertura, Min/Max Giornaliero/Storico, Target 12M & Rating SoldiOnline, Bilancio & Storico")
+st.caption("Prezzo, Var. Apertura, RVOL, Forza vs Indice, Trimestrali/Dividendi, Min/Max, Target SoldiOnline & Storico")
 
 INDICI = {
     "Watchlist Personalizzata": [],
@@ -82,6 +83,24 @@ INDICI["Tutte le Blue Chip EU (Unico)"] = sorted(list(set(
     INDICI["FTSE MIB (Italia)"] + INDICI["DAX 40 (Germania)"] + INDICI["CAC 40 (Francia)"] + INDICI["IBEX 35 (Spagna)"]
 )))
 
+BENCHMARK_MAP = {
+    ".MI": ("FTSEMIB.MI", "FTSE MIB"),
+    ".DE": ("^GDAXI", "DAX 40"),
+    ".PA": ("^FCHI", "CAC 40"),
+    ".MC": ("^IBEX", "IBEX 35"),
+    ".AS": ("^STOXX50E", "Euro Stoxx 50"),
+    ".BR": ("^STOXX50E", "Euro Stoxx 50"),
+    ".IR": ("^STOXX50E", "Euro Stoxx 50"),
+    ".HE": ("^STOXX50E", "Euro Stoxx 50"),
+}
+
+
+def benchmark_per_ticker(ticker):
+    for suffisso, info_bm in BENCHMARK_MAP.items():
+        if ticker.upper().endswith(suffisso):
+            return info_bm
+    return ("^STOXX50E", "Euro Stoxx 50")
+
 
 @st.cache_resource
 def get_http_session():
@@ -107,6 +126,9 @@ def salva_scansione_locale(nome_indice, timestamp_str, risultati):
                 "prezzo": round(float(d["prezzo"]), 4),
                 "apertura_1g": round(float(d["apertura_1g"]), 4),
                 "var_da_apertura_pct": round(float(d["var_da_apertura_pct"]), 2),
+                "rvol": round(float(d["rvol"]), 2) if d.get("rvol") is not None else None,
+                "alpha_1g": round(float(d["alpha_1g"]), 2) if d.get("alpha_1g") is not None else None,
+                "forza_totale": int(d.get("forza_totale", 50)),
                 "min_1g": round(float(d["min_1g"]), 4),
                 "max_1g": round(float(d["max_1g"]), 4),
                 "min_storico": round(float(d["min_storico"]), 4),
@@ -118,7 +140,8 @@ def salva_scansione_locale(nome_indice, timestamp_str, risultati):
                 "div_pct": round(float((d["div_yield"] or 0) * 100), 2),
                 "upside": round(float(d["upside"]), 2) if d.get("upside") is not None else None,
                 "target_12m": round(float(d["target_analisti"]), 2) if d.get("target_analisti") else None,
-                "fonte_target": d.get("fonte_target", "N/D")
+                "fonte_target": d.get("fonte_target", "N/D"),
+                "prossima_trimestrale": d.get("prossima_trimestrale", "N/D"),
             }
             for d in risultati
         ]
@@ -366,6 +389,16 @@ def formatta_euro_compatto(val):
     return f"{val:,.0f} €"
 
 
+def formatta_volumi_compatto(val):
+    if val is None or pd.isna(val) or val <= 0:
+        return "N/D"
+    if val >= 1e6:
+        return f"{val / 1e6:.2f}M"
+    if val >= 1e3:
+        return f"{val / 1e3:.0f}K"
+    return f"{int(val):,}"
+
+
 @st.cache_data(ttl=86400)
 def traduci(testo):
     if not TRADUTTORE_ATTIVO or not testo:
@@ -374,6 +407,66 @@ def traduci(testo):
         return GoogleTranslator(source="auto", target="it").translate(testo)
     except Exception:
         return testo
+
+
+def estrai_eventi_calendario(az, info):
+    """Estrae prossime date di trimestrale (Earnings) e stacco dividendo (Ex-Dividend)."""
+    prossima_trim = "N/D"
+    giorni_trim = None
+    prossimo_div = "N/D"
+
+    def _parsa_data(val):
+        if val is None:
+            return None
+        if isinstance(val, (list, tuple, pd.Series, pd.Index)):
+            for item in val:
+                dt = _parsa_data(item)
+                if dt is not None:
+                    return dt
+            return None
+        try:
+            ts = pd.to_datetime(val, errors="coerce")
+            if pd.notna(ts):
+                return ts.to_pydatetime().replace(tzinfo=None)
+        except Exception:
+            pass
+        return None
+
+    try:
+        cal = az.calendar
+        if isinstance(cal, dict):
+            dt_e = _parsa_data(cal.get("Earnings Date") or cal.get("earningsDate"))
+            if dt_e:
+                prossima_trim = dt_e.strftime("%d/%m/%Y")
+                giorni_trim = (dt_e.date() - datetime.now().date()).days
+            dt_d = _parsa_data(cal.get("Ex-Dividend Date") or cal.get("exDividendDate"))
+            if dt_d:
+                prossimo_div = dt_d.strftime("%d/%m/%Y")
+        elif isinstance(cal, pd.DataFrame) and not cal.empty:
+            for idx_name in ["Earnings Date", "Ex-Dividend Date"]:
+                if idx_name in cal.index:
+                    dt_val = _parsa_data(cal.loc[idx_name].values)
+                    if dt_val:
+                        if idx_name == "Earnings Date":
+                            prossima_trim = dt_val.strftime("%d/%m/%Y")
+                            giorni_trim = (dt_val.date() - datetime.now().date()).days
+                        else:
+                            prossimo_div = dt_val.strftime("%d/%m/%Y")
+    except Exception:
+        pass
+
+    if prossima_trim == "N/D":
+        dt_e_info = _parsa_data(info.get("earningsTimestampStart") or info.get("earningsTimestamp"))
+        if dt_e_info:
+            prossima_trim = dt_e_info.strftime("%d/%m/%Y")
+            giorni_trim = (dt_e_info.date() - datetime.now().date()).days
+
+    if prossimo_div == "N/D":
+        dt_d_info = _parsa_data(info.get("exDividendDate"))
+        if dt_d_info:
+            prossimo_div = dt_d_info.strftime("%d/%m/%Y")
+
+    return prossima_trim, giorni_trim, prossimo_div
 
 
 def calcola_valutazione_finanziaria(pe, upside, debt_to_equity_pct=None, revenue_growth=None):
@@ -441,6 +534,54 @@ def calcola_valutazione_finanziaria(pe, upside, debt_to_equity_pct=None, revenue
     return stato, score, motivo.capitalize()
 
 
+def calcola_forza_complessiva(d):
+    """Calcola un punteggio sintetico 0-100 (Fondamentali + Tecnica + Momentum/Volumi)."""
+    # 1. Fondamentali (0..40)
+    fond = 20.0
+    val_sc = d.get("val_score", 0)
+    fond += max(-10.0, min(10.0, val_sc * 3.5))
+    up = d.get("upside")
+    if up is not None:
+        fond += max(-8.0, min(10.0, up * 0.4))
+
+    # 2. Tecnica (0..35)
+    tec = 15.0
+    p = d["prezzo"]
+    s50 = d.get("sma50")
+    s200 = d.get("sma200")
+    if s50 and p > s50:
+        tec += 6.0
+    elif s50 and p < s50:
+        tec -= 4.0
+    if s200 and p > s200:
+        tec += 6.0
+    elif s200 and p < s200:
+        tec -= 4.0
+    if d.get("macd_bull"):
+        tec += 5.0
+    rsi = d.get("rsi", 50.0)
+    if 45 <= rsi <= 65:
+        tec += 3.0
+    elif rsi > 75:
+        tec -= 4.0
+
+    # 3. Momentum & Volumi (0..25)
+    mom = 12.5
+    var_ap = d.get("var_da_apertura_pct", 0.0)
+    mom += max(-7.5, min(7.5, var_ap * 2.5))
+    rvol = d.get("rvol")
+    if rvol is not None:
+        if rvol >= 1.5 and var_ap > 0:
+            mom += 5.0
+        elif rvol >= 1.5 and var_ap < 0:
+            mom -= 3.0
+        elif rvol < 0.5:
+            mom -= 2.0
+
+    totale = int(round(max(0.0, min(100.0, fond + tec + mom))))
+    return totale
+
+
 def genera_lettura_titolo(d):
     spunti = []
     p = d["prezzo"]
@@ -457,6 +598,12 @@ def genera_lettura_titolo(d):
     macd = d["macd_bull"]
     pe = d["pe"]
     div = d["div_yield"]
+    rvol = d.get("rvol")
+    alpha_1g = d.get("alpha_1g")
+    bm_nome = d.get("benchmark_nome", "Indice")
+    giorni_trim = d.get("giorni_trim")
+    prossima_trim = d.get("prossima_trim", "N/D")
+    prossimo_div = d.get("prossimo_div", "N/D")
     tb = d.get("tb", {})
 
     if ap_1g > 0:
@@ -467,6 +614,30 @@ def genera_lettura_titolo(d):
         else:
             esito_ap = f"⚪ **Invariato rispetto all'apertura ({var_ap_pct:+.2f}%)**"
         spunti.append(f"{esito_ap} — Apertura: **{ap_1g:.2f}€** → Attuale: **{p:.2f}€**.")
+
+    if rvol is not None:
+        if rvol >= 1.8:
+            spunti.append(f"🔥 **Volumi Forti (RVOL {rvol:.1f}x):** Attività ben superiore alla media 20g ({formatta_volumi_compatto(d.get('vol_oggi'))}).")
+        elif rvol <= 0.5:
+            spunti.append(f"💤 **Volumi Deboli (RVOL {rvol:.1f}x):** Scambi ridotti rispetto alla media 20g; movimento da verificare.")
+        else:
+            spunti.append(f"📊 **Volumi nella Media (RVOL {rvol:.1f}x):** Scambi odierni {formatta_volumi_compatto(d.get('vol_oggi'))} vs media {formatta_volumi_compatto(d.get('vol_avg20'))}.")
+
+    if alpha_1g is not None:
+        if alpha_1g > 0.5:
+            spunti.append(f"⚡ **Forza Relativa Positiva:** Sovraperforma **{bm_nome}** di **+{alpha_1g:.2f}%**.")
+        elif alpha_1g < -0.5:
+            spunti.append(f"🐢 **Debolezza Relativa:** Sottoperforma **{bm_nome}** di **{alpha_1g:.2f}%**.")
+
+    if giorni_trim is not None and 0 <= giorni_trim <= 7:
+        spunti.append(f"🗓️ **Alert Trimestrale Imminente:** Prossimi risultati il **{prossima_trim}** (tra {giorni_trim} giorni) — possibile maggiore volatilità.")
+    elif prossima_trim != "N/D" or prossimo_div != "N/D":
+        dettagli_cal = []
+        if prossima_trim != "N/D":
+            dettagli_cal.append(f"Trimestrale: **{prossima_trim}**")
+        if prossimo_div != "N/D":
+            dettagli_cal.append(f"Stacco Div.: **{prossimo_div}**")
+        spunti.append(f"📅 **Calendario:** {' | '.join(dettagli_cal)}.")
 
     if min_1g > 0 and max_1g > min_1g:
         pos_1g = ((p - min_1g) / (max_1g - min_1g)) * 100
@@ -715,7 +886,7 @@ def carica_extra_titolo(ticker, nome_azienda="", prezzo_rif=None):
     return eff_costi, crescita_div, news_list, patrimonio, sol_dati
 
 
-def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, usa_pausa=False):
+def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, bm_var_map=None, usa_pausa=False):
     try:
         if usa_pausa:
             time.sleep(0.15)
@@ -769,6 +940,34 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, usa_paus
         var_da_apertura_eur = prezzo_att - apertura_1g
         var_da_apertura_pct = ((prezzo_att - apertura_1g) / apertura_1g) * 100 if apertura_1g > 0 else 0.0
 
+        # Volumi Relativi (RVOL)
+        vol_oggi = float(ult["Volume"]) if ("Volume" in ult and pd.notna(ult["Volume"]) and float(ult["Volume"]) > 0) else None
+        vol_avg20 = None
+        if "Volume" in s2y.columns and len(s2y) >= 21:
+            v20 = s2y["Volume"].iloc[-21:-1].dropna()
+            if not v20.empty and float(v20.mean()) > 0:
+                vol_avg20 = float(v20.mean())
+
+        rvol = None
+        if vol_oggi is not None and vol_avg20 is not None and vol_avg20 > 0:
+            # Fattore di normalizzazione intraday se il dato è della giornata in corso (9:00 - 17:35 CET)
+            frazione_seduta = 1.0
+            try:
+                now_hm = datetime.now().hour + datetime.now().minute / 60.0
+                if 9.0 <= now_hm <= 17.5 and pd.Timestamp(ult.name).date() == datetime.now().date():
+                    frazione_seduta = max(0.15, min(1.0, (now_hm - 9.0) / 8.5))
+            except Exception:
+                frazione_seduta = 1.0
+            vol_atteso = vol_avg20 * frazione_seduta
+            rvol = vol_oggi / vol_atteso if vol_atteso > 0 else (vol_oggi / vol_avg20)
+
+        # Forza Relativa vs Indice di Riferimento
+        bm_tk, bm_nome = benchmark_per_ticker(ticker)
+        bm_var_1g = None
+        if bm_var_map and bm_tk in bm_var_map:
+            bm_var_1g = bm_var_map[bm_tk]
+        alpha_1g = (var_1g_pct - bm_var_1g) if bm_var_1g is not None else None
+
         ult_1m = s2y.tail(22)
         min_1m, max_1m = float(ult_1m["Low"].min()), float(ult_1m["High"].max())
 
@@ -780,6 +979,7 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, usa_paus
 
         info = leggi_info_con_retry(az, tentativi=2)
         nome_az = info.get("shortName") or info.get("longName") or ticker
+        prossima_trim, giorni_trim, prossimo_div = estrai_eventi_calendario(az, info)
 
         min_storico = float(info.get("allTimeLow") or s2y["Low"].min())
         max_storico = float(info.get("allTimeHigh") or s2y["High"].max())
@@ -899,6 +1099,16 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, usa_paus
             "var_da_apertura_eur": var_da_apertura_eur,
             "var_da_apertura_pct": var_da_apertura_pct,
             "var_1g_pct": var_1g_pct,
+            "vol_oggi": vol_oggi,
+            "vol_avg20": vol_avg20,
+            "rvol": rvol,
+            "benchmark_ticker": bm_tk,
+            "benchmark_nome": bm_nome,
+            "bm_var_1g": bm_var_1g,
+            "alpha_1g": alpha_1g,
+            "prossima_trimestrale": prossima_trim,
+            "giorni_trim": giorni_trim,
+            "prossimo_div": prossimo_div,
             "min_1g": min_1g,
             "max_1g": max_1g,
             "min_1m": min_1m,
@@ -930,15 +1140,35 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, usa_paus
             "storico_1m": s1m,
             "storico_1y": s1y
         }
+        dati["forza_totale"] = calcola_forza_complessiva(dati)
         dati["lettura"] = genera_lettura_titolo(dati)
         return dati
     except Exception:
         return None
 
 
+@st.cache_data(ttl=1800, show_spinner=False)
+def recupera_var_benchmark(tickers):
+    bm_set = sorted({benchmark_per_ticker(tk)[0] for tk in tickers})
+    bm_map = {}
+    for bm in bm_set:
+        try:
+            df_bm = yf.download(bm, period="5d", auto_adjust=False, progress=False)
+            if df_bm is not None and not df_bm.empty:
+                if isinstance(df_bm.columns, pd.MultiIndex):
+                    df_bm.columns = df_bm.columns.get_level_values(0)
+                s_c = df_bm["Close"].dropna()
+                if len(s_c) >= 2:
+                    bm_map[bm] = ((float(s_c.iloc[-1]) - float(s_c.iloc[-2])) / float(s_c.iloc[-2])) * 100
+        except Exception:
+            continue
+    return bm_map
+
+
 @st.cache_data(ttl=1800)
 def analizza_titolo(ticker):
-    return elabora_singolo_titolo(ticker, usa_pausa=False)
+    bm_map = recupera_var_benchmark([ticker])
+    return elabora_singolo_titolo(ticker, bm_var_map=bm_map, usa_pausa=False)
 
 
 def estrai_df_ticker(bulk_df, ticker):
@@ -976,8 +1206,9 @@ def scansiona_con_progresso(tickers):
         return []
 
     stato_box = st.empty()
-    barra = st.progress(0, text=f"Scaricamento storico per {totale} titoli...")
+    barra = st.progress(0, text=f"Scaricamento storico e indici di riferimento per {totale} titoli...")
     bulk_2y, bulk_1d = scarica_dati_bulk(tickers_unici)
+    bm_var_map = recupera_var_benchmark(tickers_unici)
 
     risultati = []
     completati = 0
@@ -989,6 +1220,7 @@ def scansiona_con_progresso(tickers):
                 tk,
                 estrai_df_ticker(bulk_2y, tk),
                 estrai_df_ticker(bulk_1d, tk),
+                bm_var_map,
                 True
             ): tk for tk in tickers_unici
         }
@@ -996,7 +1228,7 @@ def scansiona_con_progresso(tickers):
             tk = futures[future]
             completati += 1
             pct = min(completati / totale, 1.0)
-            barra.progress(pct, text=f"Analisi prezzi, apertura, rating SoldiOnline & tecnici: {completati}/{totale} ({tk})")
+            barra.progress(pct, text=f"Analisi prezzi, RVOL, alpha & rating: {completati}/{totale} ({tk})")
             try:
                 res = future.result()
                 if res:
@@ -1030,7 +1262,7 @@ def disegna_grafico(df):
 def mostra_riepilogo_valutazioni(dati_lista):
     sottovalutati = sorted(
         [d for d in dati_lista if d.get("val_stato") == "Sottovalutato 💎"],
-        key=lambda x: (x.get("val_score", 0), x.get("upside") if x.get("upside") is not None else -999),
+        key=lambda x: (x.get("forza_totale", 0), x.get("upside") if x.get("upside") is not None else -999),
         reverse=True
     )
     sopravvalutati = sorted(
@@ -1051,7 +1283,7 @@ def mostra_riepilogo_valutazioni(dati_lista):
                 for d in sottovalutati:
                     pe_txt = f"P/E {d['pe']:.1f}x" if d.get("pe") else "P/E N/D"
                     up_txt = f"Target {d['upside']:+.1f}%" if d.get("upside") is not None else "Target N/D"
-                    st.markdown(f"- **{d['nome']}** (`{d['ticker']}`) — {d['prezzo']:.2f}€ | {pe_txt} | {up_txt}")
+                    st.markdown(f"- **{d['nome']}** (`{d['ticker']}`) — {d['prezzo']:.2f}€ | Forza {d.get('forza_totale', 50)}/100 | {pe_txt} | {up_txt}")
             else:
                 st.caption("Nessun titolo classificato come sottovalutato.")
 
@@ -1061,7 +1293,7 @@ def mostra_riepilogo_valutazioni(dati_lista):
                 for d in sopravvalutati:
                     pe_txt = f"P/E {d['pe']:.1f}x" if d.get("pe") else "P/E N/D"
                     up_txt = f"Target {d['upside']:+.1f}%" if d.get("upside") is not None else "Target N/D"
-                    st.markdown(f"- **{d['nome']}** (`{d['ticker']}`) — {d['prezzo']:.2f}€ | {pe_txt} | {up_txt}")
+                    st.markdown(f"- **{d['nome']}** (`{d['ticker']}`) — {d['prezzo']:.2f}€ | Forza {d.get('forza_totale', 50)}/100 | {pe_txt} | {up_txt}")
             else:
                 st.caption("Nessun titolo classificato come sopravvalutato.")
 
@@ -1078,10 +1310,12 @@ def mostra_tabella_e_export(filtrati, prezzi_carico=None, nome_idx=""):
         righe.append({
             "Ticker": tk,
             "Azienda": d["nome"],
+            "Forza": d.get("forza_totale", 50),
             "Attuale (€)": round(d["prezzo"], 2),
             "Apertura (€)": round(d["apertura_1g"], 2),
-            "Var. Apertura (%)": round(d["var_da_apertura_pct"], 2),
-            "Var. Apertura (€)": round(d["var_da_apertura_eur"], 3),
+            "Var. Ap. (%)": round(d["var_da_apertura_pct"], 2),
+            "RVOL": round(d["rvol"], 2) if d.get("rvol") is not None else None,
+            "Alpha vs Ind. (%)": round(d["alpha_1g"], 2) if d.get("alpha_1g") is not None else None,
             "Min 1G (€)": round(d["min_1g"], 2),
             "Max 1G (€)": round(d["max_1g"], 2),
             "Min Storico (€)": round(d["min_storico"], 2),
@@ -1091,6 +1325,7 @@ def mostra_tabella_e_export(filtrati, prezzi_carico=None, nome_idx=""):
             "Target 12M (€)": round(d["target_analisti"], 2) if d.get("target_analisti") else None,
             "Upside 12M (%)": round(d["upside"], 1) if d.get("upside") is not None else None,
             "Fonte Target": d.get("fonte_target", "N/D"),
+            "Trimestrale": d.get("prossima_trimestrale", "N/D"),
             "Valutazione": d.get("val_stato", "N/D"),
             "RSI": round(d["rsi"], 1),
             "P/E": round(d["pe"], 1) if d.get("pe") else None,
@@ -1101,7 +1336,7 @@ def mostra_tabella_e_export(filtrati, prezzi_carico=None, nome_idx=""):
     if not prezzi_carico:
         df_tab = df_tab.drop(columns=["Carico (€)", "P&L (%)"])
 
-    st.markdown("### 📋 Tabella Riepilogativa (Attuale, Var. Apertura, Min Giorno, Storico & Target 12M)")
+    st.markdown("### 📋 Tabella Riepilogativa")
     st.dataframe(df_tab, use_container_width=True, hide_index=True)
 
     csv_bytes = df_tab.to_csv(index=False).encode("utf-8")
@@ -1120,6 +1355,8 @@ def mostra_scheda(d, espandi=False, prezzo_carico=None):
     tb = d.get("tb", {})
     up_str = f" | 🎯 {d['upside']:+.1f}%" if d.get("upside") is not None else ""
     val_str = f" | {d['val_stato']}" if d.get("val_stato") and d["val_stato"] != "N/D" else ""
+    forza_str = f" | ⚡ Forza {d.get('forza_totale', 50)}/100"
+    rvol_str = f" | 📊 RVOL {d['rvol']:.1f}x" if d.get("rvol") is not None else ""
     pnl_str = ""
     if prezzo_carico and prezzo_carico > 0:
         pnl = ((d["prezzo"] - prezzo_carico) / prezzo_carico) * 100
@@ -1137,7 +1374,8 @@ def mostra_scheda(d, espandi=False, prezzo_carico=None):
 
     titolo_expander = (
         f"**{d['nome']}** | Attuale: **{d['prezzo']:.2f}€** ({ap_header_str}) | "
-        f"Min 1G: **{d['min_1g']:.2f}€** | Min Storico: **{d['min_storico']:.2f}€** | {badge}{val_str}{up_str}{pnl_str}"
+        f"Min 1G: **{d['min_1g']:.2f}€** | Min Storico: **{d['min_storico']:.2f}€** | "
+        f"{badge}{forza_str}{rvol_str}{val_str}{up_str}{pnl_str}"
     )
 
     with st.expander(titolo_expander, expanded=espandi):
@@ -1158,6 +1396,24 @@ def mostra_scheda(d, espandi=False, prezzo_carico=None):
             val_12m = f"{d['target_analisti']:.2f}€" if d.get("target_analisti") else "N/D"
             delta_12m = f"{d['upside']:+.1f}%" if d.get("upside") is not None else None
             st.metric(f"Target 12M ({d.get('fonte_target', 'N/D')})", val_12m, delta=delta_12m)
+
+        st.markdown("#### 📊 Volumi Relativi, Forza vs Indice & Calendario")
+        v1, v2, v3, v4 = st.columns(4)
+        with v1:
+            rvol_val = f"{d['rvol']:.2f}x" if d.get("rvol") is not None else "N/D"
+            rvol_sub = f"Oggi: {formatta_volumi_compatto(d.get('vol_oggi'))}"
+            st.metric("Volume Relativo (RVOL)", rvol_val, rvol_sub, delta_color="off")
+        with v2:
+            alpha_val = f"{d['alpha_1g']:+.2f}%" if d.get("alpha_1g") is not None else "N/D"
+            alpha_sub = f"vs {d.get('benchmark_nome', 'Indice')}"
+            st.metric("Forza vs Indice", alpha_val, alpha_sub)
+        with v3:
+            st.metric("Prossima Trimestrale", d.get("prossima_trimestrale", "N/D"), f"Stacco Div: {d.get('prossimo_div', 'N/D')}", delta_color="off")
+        with v4:
+            st.metric("Score Forza Totale", f"{d.get('forza_totale', 50)} / 100", d.get("val_stato", "N/D"), delta_color="off")
+
+        if d.get("giorni_trim") is not None and 0 <= d["giorni_trim"] <= 7:
+            st.warning(f"🗓️ **Attenzione:** La prossima trimestrale è prevista tra **{d['giorni_trim']} giorni** ({d['prossima_trimestrale']}).")
 
         if prezzo_carico and prezzo_carico > 0:
             pnl_val = d["prezzo"] - prezzo_carico
@@ -1333,6 +1589,7 @@ with tab_indice:
     if strategia_rapida == "💎 Value + Alto Dividendo":
         filtro_val = st.selectbox("Filtro Valutazione Finanziaria", ["Sottovalutato 💎", "Tutti", "In linea ⚖️", "Sopravvalutato ⚠️"])
         filtro_apertura = st.selectbox("Filtro Movimento da Apertura", ["Tutti", "Saliti dall'apertura (> 0%)", "Forti rialzi da apertura (> +1.5%)", "Scesi dall'apertura (< 0%)"])
+        filtro_rvol = st.selectbox("Filtro Volumi Relativi (RVOL)", ["Tutti", "Volumi sopra media (RVOL > 1.2x)", "Volumi forti (RVOL > 1.8x)"])
         filtro_rsi = st.selectbox("Filtro RSI", ["Tutti", "Ipervenduto (< 30)", "Neutro (30 - 70)", "Ipercomprato (> 70)"])
         filtro_trend = st.selectbox("Filtro Trend", ["Tutti", "Rialzista (Prezzo > SMA 50)", "Golden Cross (Prezzo > SMA 50 > SMA 200)", "Ribassista (Prezzo < SMA 50)"])
         filtro_div = st.selectbox("Filtro Dividendo", ["> 4%", "Tutti", "> 2%", "> 6%"])
@@ -1340,6 +1597,7 @@ with tab_indice:
     elif strategia_rapida == "🟢 Rimbalzo Tecnico":
         filtro_val = st.selectbox("Filtro Valutazione Finanziaria", ["Tutti", "Sottovalutato 💎", "In linea ⚖️", "Sopravvalutato ⚠️"])
         filtro_apertura = st.selectbox("Filtro Movimento da Apertura", ["Tutti", "Saliti dall'apertura (> 0%)", "Forti rialzi da apertura (> +1.5%)", "Scesi dall'apertura (< 0%)"])
+        filtro_rvol = st.selectbox("Filtro Volumi Relativi (RVOL)", ["Tutti", "Volumi sopra media (RVOL > 1.2x)", "Volumi forti (RVOL > 1.8x)"])
         filtro_rsi = st.selectbox("Filtro RSI", ["Ipervenduto (< 30)", "Tutti", "Neutro (30 - 70)", "Ipercomprato (> 70)"])
         filtro_trend = st.selectbox("Filtro Trend", ["Tutti", "Rialzista (Prezzo > SMA 50)", "Golden Cross (Prezzo > SMA 50 > SMA 200)", "Ribassista (Prezzo < SMA 50)"])
         filtro_div = st.selectbox("Filtro Dividendo", ["Tutti", "> 2%", "> 4%", "> 6%"])
@@ -1347,6 +1605,7 @@ with tab_indice:
     elif strategia_rapida == "📈 Momentum Sano":
         filtro_val = st.selectbox("Filtro Valutazione Finanziaria", ["Tutti", "Sottovalutato 💎", "In linea ⚖️", "Sopravvalutato ⚠️"])
         filtro_apertura = st.selectbox("Filtro Movimento da Apertura", ["Saliti dall'apertura (> 0%)", "Tutti", "Forti rialzi da apertura (> +1.5%)", "Scesi dall'apertura (< 0%)"])
+        filtro_rvol = st.selectbox("Filtro Volumi Relativi (RVOL)", ["Tutti", "Volumi sopra media (RVOL > 1.2x)", "Volumi forti (RVOL > 1.8x)"])
         filtro_rsi = st.selectbox("Filtro RSI", ["Neutro (30 - 70)", "Tutti", "Ipervenduto (< 30)", "Ipercomprato (> 70)"])
         filtro_trend = st.selectbox("Filtro Trend", ["Golden Cross (Prezzo > SMA 50 > SMA 200)", "Tutti", "Rialzista (Prezzo > SMA 50)", "Ribassista (Prezzo < SMA 50)"])
         filtro_div = st.selectbox("Filtro Dividendo", ["Tutti", "> 2%", "> 4%", "> 6%"])
@@ -1354,6 +1613,7 @@ with tab_indice:
     else:
         filtro_val = st.selectbox("Filtro Valutazione Finanziaria", ["Tutti", "Sottovalutato 💎", "In linea ⚖️", "Sopravvalutato ⚠️"])
         filtro_apertura = st.selectbox("Filtro Movimento da Apertura", ["Tutti", "Saliti dall'apertura (> 0%)", "Forti rialzi da apertura (> +1.5%)", "Scesi dall'apertura (< 0%)"])
+        filtro_rvol = st.selectbox("Filtro Volumi Relativi (RVOL)", ["Tutti", "Volumi sopra media (RVOL > 1.2x)", "Volumi forti (RVOL > 1.8x)"])
         filtro_rsi = st.selectbox("Filtro RSI", ["Tutti", "Ipervenduto (< 30)", "Neutro (30 - 70)", "Ipercomprato (> 70)"])
         filtro_trend = st.selectbox("Filtro Trend", ["Tutti", "Rialzista (Prezzo > SMA 50)", "Golden Cross (Prezzo > SMA 50 > SMA 200)", "Ribassista (Prezzo < SMA 50)"])
         filtro_div = st.selectbox("Filtro Dividendo", ["Tutti", "> 2%", "> 4%", "> 6%"])
@@ -1361,7 +1621,20 @@ with tab_indice:
 
     ordina_per = st.selectbox(
         "Ordina risultati per",
-        ["Nessuno (Ordine Lista)", "Var. da Apertura (%)", "Valutazione (Score)", "P&L (%)", "RSI", "Potenziale Target 12M (%)", "Dividendo (%)", "P/E Ratio", "Prezzo"]
+        [
+            "Nessuno (Ordine Lista)",
+            "Score Forza Totale",
+            "Var. da Apertura (%)",
+            "RVOL (Volumi Relativi)",
+            "Forza vs Indice (Alpha %)",
+            "Valutazione (Score)",
+            "P&L (%)",
+            "RSI",
+            "Potenziale Target 12M (%)",
+            "Dividendo (%)",
+            "P/E Ratio",
+            "Prezzo"
+        ]
     )
     direzione = st.selectbox("Direzione ordinamento", ["Crescente (Dal più basso)", "Decrescente (Dal più alto)"])
 
@@ -1409,6 +1682,12 @@ with tab_indice:
                 if filtro_apertura == "Scesi dall'apertura (< 0%)" and var_ap >= 0:
                     continue
 
+                rvol_d = d.get("rvol")
+                if filtro_rvol == "Volumi sopra media (RVOL > 1.2x)" and (rvol_d is None or rvol_d <= 1.2):
+                    continue
+                if filtro_rvol == "Volumi forti (RVOL > 1.8x)" and (rvol_d is None or rvol_d <= 1.8):
+                    continue
+
                 if filtro_rsi == "Ipervenduto (< 30)" and d["rsi"] >= 30:
                     continue
                 if filtro_rsi == "Neutro (30 - 70)" and not (30 <= d["rsi"] <= 70):
@@ -1447,8 +1726,14 @@ with tab_indice:
                 return ((item["prezzo"] - pc) / pc) * 100 if pc else None
 
             reverse_ord = direzione == "Decrescente (Dal più alto)"
-            if ordina_per == "Var. da Apertura (%)":
+            if ordina_per == "Score Forza Totale":
+                filtrati.sort(key=lambda x: x.get("forza_totale", 50), reverse=reverse_ord)
+            elif ordina_per == "Var. da Apertura (%)":
                 filtrati.sort(key=lambda x: x.get("var_da_apertura_pct", 0.0), reverse=reverse_ord)
+            elif ordina_per == "RVOL (Volumi Relativi)":
+                filtrati.sort(key=lambda x: x["rvol"] if x.get("rvol") is not None else (-999 if reverse_ord else 9999), reverse=reverse_ord)
+            elif ordina_per == "Forza vs Indice (Alpha %)":
+                filtrati.sort(key=lambda x: x["alpha_1g"] if x.get("alpha_1g") is not None else (-999 if reverse_ord else 9999), reverse=reverse_ord)
             elif ordina_per == "Valutazione (Score)":
                 filtrati.sort(key=lambda x: x.get("val_score", 0), reverse=reverse_ord)
             elif ordina_per == "P&L (%)":
@@ -1523,15 +1808,18 @@ with tab_confronto:
         st.markdown("### 📊 Confronto Diretto Metriche")
         df_cmp = pd.DataFrame({
             "Metrica": [
+                "Score Forza Totale",
                 "Prezzo Attuale (€)",
                 "Apertura Giornata (€)",
                 "Var. da Apertura (% / €)",
+                "Volume Relativo (RVOL)",
+                "Forza vs Indice (Alpha %)",
+                "Prossima Trimestrale",
                 "Minimo Giornata (€)",
                 "Massimo Giornata (€)",
                 "Minimo Storico (€)",
                 "Massimo Storico (€)",
                 "Valutazione",
-                "Score Valutazione",
                 "Target 12M (€)",
                 "Fonte Target 12M",
                 "Potenziale Upside (%)",
@@ -1541,15 +1829,18 @@ with tab_confronto:
                 "Debt / Equity"
             ],
             f"{d_a['nome']} ({d_a['ticker']})": [
+                f"{d_a.get('forza_totale', 50)}/100",
                 f"{d_a['prezzo']:.2f}€",
                 f"{d_a['apertura_1g']:.2f}€",
                 f"{d_a['var_da_apertura_pct']:+.2f}% ({d_a['var_da_apertura_eur']:+.2f}€)",
+                f"{d_a['rvol']:.2f}x" if d_a.get("rvol") is not None else "N/D",
+                f"{d_a['alpha_1g']:+.2f}%" if d_a.get("alpha_1g") is not None else "N/D",
+                d_a.get("prossima_trimestrale", "N/D"),
                 f"{d_a['min_1g']:.2f}€",
                 f"{d_a['max_1g']:.2f}€",
                 f"{d_a['min_storico']:.2f}€",
                 f"{d_a['max_storico']:.2f}€",
                 d_a.get("val_stato", "N/D"),
-                d_a.get("val_score", 0),
                 f"{d_a['target_analisti']:.2f}€" if d_a.get("target_analisti") else "N/D",
                 d_a.get("fonte_target", "N/D"),
                 f"{d_a['upside']:+.1f}%" if d_a.get("upside") is not None else "N/D",
@@ -1559,15 +1850,18 @@ with tab_confronto:
                 pat_a.get("debt_equity", "N/D")
             ],
             f"{d_b['nome']} ({d_b['ticker']})": [
+                f"{d_b.get('forza_totale', 50)}/100",
                 f"{d_b['prezzo']:.2f}€",
                 f"{d_b['apertura_1g']:.2f}€",
                 f"{d_b['var_da_apertura_pct']:+.2f}% ({d_b['var_da_apertura_eur']:+.2f}€)",
+                f"{d_b['rvol']:.2f}x" if d_b.get("rvol") is not None else "N/D",
+                f"{d_b['alpha_1g']:+.2f}%" if d_b.get("alpha_1g") is not None else "N/D",
+                d_b.get("prossima_trimestrale", "N/D"),
                 f"{d_b['min_1g']:.2f}€",
                 f"{d_b['max_1g']:.2f}€",
                 f"{d_b['min_storico']:.2f}€",
                 f"{d_b['max_storico']:.2f}€",
                 d_b.get("val_stato", "N/D"),
-                d_b.get("val_score", 0),
                 f"{d_b['target_analisti']:.2f}€" if d_b.get("target_analisti") else "N/D",
                 d_b.get("fonte_target", "N/D"),
                 f"{d_b['upside']:+.1f}%" if d_b.get("upside") is not None else "N/D",
@@ -1614,6 +1908,8 @@ with tab_storico:
                         "Prezzo Att (€)": n["prezzo"],
                         "Var. Prezzo (%)": round(var_p, 2),
                         "Var. Apertura Att (%)": n.get("var_da_apertura_pct"),
+                        "RVOL Att": n.get("rvol"),
+                        "Forza Att": n.get("forza_totale"),
                         "Min 1G Att (€)": n.get("min_1g"),
                         "Min Storico (€)": n.get("min_storico"),
                         "Val. Prec": b.get("val_stato", "N/D"),
