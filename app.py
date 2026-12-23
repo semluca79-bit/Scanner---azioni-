@@ -3,7 +3,6 @@ import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
 from urllib.parse import quote
 
 import altair as alt
@@ -122,7 +121,15 @@ def salva_portafoglio_locale(watchlist_txt, carico_txt):
         pass
 
 
-# --- SIDEBAR: PARAMETRI DINAMICI SEGNALI, STOP-LOSS ATR & QUALITA ---
+# --- RESET FILTRI ---
+def reset_filtri_sidebar():
+    st.session_state["min_score_bilancio_cfg"] = 0
+    st.session_state["solo_turnaround_cfg"] = False
+    st.session_state["escludi_value_trap_cfg"] = False
+    st.session_state["solo_rev_target_cfg"] = "Tutti"
+
+
+# --- SIDEBAR ---
 with st.sidebar:
     st.header("⚙️ Parametri Segnali & Rischio")
     st.caption("Modifica in tempo reale le soglie operative, il moltiplicatore ATR e la qualità minima.")
@@ -149,13 +156,17 @@ with st.sidebar:
 
     st.divider()
     st.subheader("🧾 Filtri Bilancio & Turnaround")
-    min_score_bilancio_cfg = st.slider("Score Bilancio Minimo (0 = off)", 0, 85, 0, 5)
-    solo_turnaround_cfg = st.checkbox("Solo Turnaround / Ristrutturazione", value=False)
-    escludi_value_trap_cfg = st.checkbox("Escludi Value Trap Dividendi", value=False)
+    min_score_bilancio_cfg = st.slider("Score Bilancio Minimo (0 = off)", 0, 85, 0, 5, key="min_score_bilancio_cfg")
+    solo_turnaround_cfg = st.checkbox("Solo Turnaround / Ristrutturazione", value=False, key="solo_turnaround_cfg")
+    escludi_value_trap_cfg = st.checkbox("Escludi Value Trap Dividendi", value=False, key="escludi_value_trap_cfg")
     solo_rev_target_cfg = st.selectbox(
         "Filtro Revisioni Target",
-        ["Tutti", "Solo Rivisti al Rialzo 📈", "Solo Rivisti al Ribasso 📉"]
+        ["Tutti", "Solo Rivisti al Rialzo 📈", "Solo Rivisti al Ribasso 📉"],
+        key="solo_rev_target_cfg"
     )
+    st.button("🔄 Reset Filtri", on_click=reset_filtri_sidebar, use_container_width=True)
+
+    usa_soldionline = st.checkbox("Consulta SoldiOnline (più lento)", value=False)
 
 
 def _safe_float(val):
@@ -195,16 +206,14 @@ def get_http_session():
     return sessione
 
 
-# --- REVISIONI TARGET PRICE (BROKER + STORICO LOCALE) ---
 @st.cache_data(ttl=21600, show_spinner=False)
 def recupera_revisioni_target_broker(ticker):
-    """Recupera le ultime revisioni di rating/target da Yahoo Finance (upgrades_downgrades)."""
     eventi = []
     direzione_netta = "Neutro ➖"
     try:
         az = yf.Ticker(ticker)
         df_rev = az.upgrades_downgrades
-        if df_rev is not None and not df_rev.empty:
+        if df_rev is not None and isinstance(df_rev, pd.DataFrame) and not df_rev.empty:
             df_rev = df_rev.sort_index(ascending=False).head(5)
             up_cnt = down_cnt = 0
             for idx, riga in df_rev.iterrows():
@@ -253,10 +262,9 @@ def recupera_revisioni_target_broker(ticker):
     except Exception:
         pass
 
-    ultimo = eventi[0] if eventi else None
     return {
         "direzione": direzione_netta,
-        "ultimo": ultimo,
+        "ultimo": eventi[0] if eventi else None,
         "eventi": eventi,
     }
 
@@ -284,7 +292,6 @@ def carica_storico_locale_raw():
 
 
 def rileva_revisione_target_storica(ticker, target_attuale):
-    """Confronta il target 12M attuale con l'ultima scansione salvata per lo stesso ticker."""
     if not target_attuale:
         return None
     sessioni = carica_storico_locale_raw()
@@ -402,6 +409,28 @@ def calcola_segnali_orizzonti(d, soglia_buy=1.25, soglia_sell=-1.25):
     return {"breve": az_breve, "medio": az_medio, "lungo": az_lungo}
 
 
+def genera_lettura_titolo(d):
+    spunti = []
+    seg, r_atr = d.get("segnali", {}), d.get("rischio_atr", {})
+    if seg:
+        spunti.append(f"🧭 **Segnali:** Breve **{seg.get('breve')}** | Medio **{seg.get('medio')}** | Lungo **{seg.get('lungo')}**.")
+    if r_atr and r_atr.get("atr_eur", 0) > 0:
+        spunti.append(f"🛡️ **Trailing Stop ATR:** **{r_atr['trailing_stop']:.2f}** (-{r_atr['dist_stop_pct']:.2f}% | {r_atr['stato_stop']}) — TP **{r_atr['take_profit']:.2f}**.")
+    rev_dir = d.get("rev_target_dir", "Neutro ➖")
+    if "rialzo" in rev_dir.lower():
+        spunti.append("📈 **Revisione Target:** Target/giudizi rivisti **al rialzo**.")
+    elif "ribasso" in rev_dir.lower():
+        spunti.append("📉 **Revisione Target:** Target/giudizi rivisti **al ribasso**.")
+    rev_st = d.get("rev_target_storica")
+    if rev_st:
+        spunti.append(f"🕒 **Storico Target:** {rev_st['verso']} **{rev_st['diff_pct']:+.1f}%** vs {rev_st['tp_prev']:.2f} (scansione {rev_st['data_rif']}).")
+    if d.get("turnaround"):
+        spunti.append("🔄 **Turnaround:** Margini operativi in risalita con indebitamento sotto controllo.")
+    if d.get("upside") is not None:
+        spunti.append(f"🎯 **Target 12M:** **{d['target_analisti']:.2f}** ({d['upside']:+.1f}%).")
+    return spunti or ["⚪ **Fase Laterale.**"]
+
+
 def applica_parametri_dinamici(d, soglia_buy, soglia_sell, atr_mult, rr_ratio):
     copia = dict(d)
     copia["segnali"] = calcola_segnali_orizzonti(copia, soglia_buy=soglia_buy, soglia_sell=soglia_sell)
@@ -513,7 +542,7 @@ def recupera_soldionline_rating(ticker, nome_azienda="", prezzo_rif=None):
     candidati = []
     for q_term in ([nome_ricerca] + ([simbolo] if simbolo not in nome_ricerca.upper() else [])):
         try:
-            resp = sessione.get("https://www.soldionline.it/ricerca", params={"q": f"{q_term} raccomandazioni target price"}, timeout=3.5)
+            resp = sessione.get("https://www.soldionline.it/ricerca", params={"q": f"{q_term} raccomandazioni target price"}, timeout=3.0)
             if resp.status_code == 200 and resp.text:
                 links = re.findall(r'href="(https://www\.soldionline\.it/notizie/[^"]+)"[^>]*>(.*?)</a>', resp.text, flags=re.IGNORECASE | re.DOTALL)
                 for href, raw_title in links:
@@ -533,17 +562,6 @@ def recupera_soldionline_rating(ticker, nome_azienda="", prezzo_rif=None):
         risultato["target_sol"] = round(sum(target_estratti) / len(target_estratti), 2)
         risultato["num_giudizi"] = len(target_estratti)
     return risultato
-
-
-def formatta_euro_compatto(val, valuta="€"):
-    if val is None or pd.isna(val):
-        return "N/D"
-    abs_v = abs(val)
-    if abs_v >= 1e9:
-        return f"{val / 1e9:.2f} Mld {valuta}"
-    if abs_v >= 1e6:
-        return f"{val / 1e6:.1f} Mln {valuta}"
-    return f"{val:,.0f} {valuta}"
 
 
 def calcola_valutazione_finanziaria(pe, upside, debt_to_equity_pct=None, revenue_growth=None):
@@ -590,28 +608,6 @@ def calcola_forza_complessiva(d):
         tec += 5.0
     mom = 12.5 + max(-7.5, min(7.5, d.get("var_da_apertura_pct", 0.0) * 2.5))
     return int(round(max(0.0, min(100.0, fond + tec + mom))))
-
-
-def genera_lettura_titolo(d):
-    spunti = []
-    seg, r_atr = d.get("segnali", {}), d.get("rischio_atr", {})
-    if seg:
-        spunti.append(f"🧭 **Segnali:** Breve **{seg.get('breve')}** | Medio **{seg.get('medio')}** | Lungo **{seg.get('lungo')}**.")
-    if r_atr and r_atr.get("atr_eur", 0) > 0:
-        spunti.append(f"🛡️ **Trailing Stop ATR:** **{r_atr['trailing_stop']:.2f}** (-{r_atr['dist_stop_pct']:.2f}% | {r_atr['stato_stop']}) — TP **{r_atr['take_profit']:.2f}**.")
-    rev_dir = d.get("rev_target_dir", "Neutro ➖")
-    if "rialzo" in rev_dir.lower():
-        spunti.append("📈 **Revisione Target:** Target/giudizi rivisti **al rialzo**.")
-    elif "ribasso" in rev_dir.lower():
-        spunti.append("📉 **Revisione Target:** Target/giudizi rivisti **al ribasso**.")
-    rev_st = d.get("rev_target_storica")
-    if rev_st:
-        spunti.append(f"🕒 **Storico Target:** {rev_st['verso']} **{rev_st['diff_pct']:+.1f}%** vs {rev_st['tp_prev']:.2f} (scansione {rev_st['data_rif']}).")
-    if d.get("turnaround"):
-        spunti.append("🔄 **Turnaround:** Margini operativi in risalita con indebitamento sotto controllo.")
-    if d.get("upside") is not None:
-        spunti.append(f"🎯 **Target 12M:** **{d['target_analisti']:.2f}** ({d['upside']:+.1f}%).")
-    return spunti or ["⚪ **Fase Laterale.**"]
 
 
 def calcola_tecnici(df):
@@ -701,7 +697,11 @@ def calcola_potenziale_fondamentale(ticker, settore="", div_yield=0.0):
 
     op_margin = (ebit_curr / ric_curr * 100.0) if (ebit_curr is not None and ric_curr and ric_curr != 0) else None
     op_margin_prev = (ebit_prev / ric_prev * 100.0) if (ebit_prev is not None and ric_prev and ric_prev != 0) else None
-    turnaround_flag = bool(op_margin is not None and op_margin_prev is not None and (op_margin - op_margin_prev) >= 2.0 and (debito_yoy is None or debito_yoy <= 5.0))
+    turnaround_flag = bool(
+        op_margin is not None and op_margin_prev is not None
+        and (op_margin - op_margin_prev) >= 2.0
+        and (debito_yoy is None or debito_yoy <= 5.0)
+    )
 
     net_margin = (utile_curr / ric_curr * 100.0) if (utile_curr is not None and ric_curr and ric_curr != 0) else None
     roe = (utile_curr / eq_curr * 100.0) if (utile_curr is not None and eq_curr and eq_curr > 0) else None
@@ -807,7 +807,7 @@ def valuta_potenziale_bilancio_lista(dati_lista, max_titoli=40):
         return []
     mappa_meta = {d["ticker"]: d for d in campione}
     righe = []
-    with ThreadPoolExecutor(max_workers=4) as ex:
+    with ThreadPoolExecutor(max_workers=3) as ex:
         futuri = {ex.submit(calcola_potenziale_fondamentale, tk, d.get("settore", ""), d.get("div_yield", 0.0)): tk for tk, d in mappa_meta.items()}
         for fut in as_completed(futuri):
             tk = futuri[fut]
@@ -832,23 +832,22 @@ def valuta_potenziale_bilancio_lista(dati_lista, max_titoli=40):
     return righe
 
 
-def leggi_info_con_retry(az, tentativi=2):
-    for i in range(tentativi):
+def leggi_info_sicura(az):
+    for attr in ("fast_info", "info"):
         try:
-            res = az.info
-            if isinstance(res, dict) and len(res) > 3:
-                return res
+            if attr == "info":
+                res = az.info
+                if isinstance(res, dict) and len(res) > 3:
+                    return res
         except Exception:
-            pass
-        if i < tentativi - 1:
-            time.sleep(0.35 * (i + 1))
+            continue
     return {}
 
 
-def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, bm_var_map=None, usa_pausa=False):
+def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, bm_var_map=None, usa_pausa=False, usa_sol=False):
     try:
         if usa_pausa:
-            time.sleep(0.15)
+            time.sleep(0.08)
         az = yf.Ticker(ticker)
         s_full = storico_pre if storico_pre is not None else az.history(period="2y", auto_adjust=False)
         if s_full is None or s_full.empty:
@@ -857,7 +856,7 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, bm_var_m
             s_full.columns = s_full.columns.get_level_values(0)
         s_full = s_full.dropna(subset=["Close", "High", "Low"])
         s_full = s_full[(s_full["Low"] > 0) & (s_full["High"] > 0)]
-        if len(s_full) < 26:
+        if len(s_full) < 20:
             return None
 
         s2y = calcola_tecnici(s_full.tail(504).copy())
@@ -893,7 +892,7 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, bm_var_m
         alpha_1g = (var_1g_pct - bm_var_1g) if bm_var_1g is not None else None
 
         ult_1m, ult_1y = s2y.tail(22), s2y.tail(252)
-        info = leggi_info_con_retry(az, tentativi=2)
+        info = leggi_info_sicura(az)
         nome_az = info.get("shortName") or info.get("longName") or ticker
         settore = info.get("sector") or info.get("industry") or ""
         valuta = info.get("currency") or "EUR"
@@ -906,8 +905,10 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, bm_var_m
         raw_div = info.get("dividendYield") or info.get("trailingAnnualDividendYield") or 0
         div_y = raw_div / 100 if raw_div > 0.25 else raw_div
 
-        sol_info = recupera_soldionline_rating(ticker, nome_az, prezzo_att)
-        target_analisti = sol_info.get("target_sol") or info.get("targetMeanPrice") or info.get("targetMedianPrice")
+        target_analisti = info.get("targetMeanPrice") or info.get("targetMedianPrice")
+        if usa_sol:
+            sol_info = recupera_soldionline_rating(ticker, nome_az, prezzo_att)
+            target_analisti = sol_info.get("target_sol") or target_analisti
         target_analisti = float(target_analisti) if target_analisti else None
         upside = ((target_analisti - prezzo_att) / prezzo_att) * 100 if (target_analisti and prezzo_att > 0) else None
         de_pct = float(info["debtToEquity"]) if info.get("debtToEquity") is not None else None
@@ -937,7 +938,7 @@ def elabora_singolo_titolo(ticker, storico_pre=None, intraday_pre=None, bm_var_m
             "rev_target_storica": rev_storica,
             "val_stato": val_stato, "val_score": val_score, "val_motivo": val_motivo,
             "score_bilancio": None, "turnaround": False, "value_trap": False, "div_stato": "N/D",
-            "storico_1d": s1d[["Close"]].rename(columns={"Close": "Prezzo"}),
+            "storico_1d": s1d[["Prezzo"]],
             "storico_1m": ult_1m[["Close", "SMA 50", "SMA 200"]].rename(columns={"Close": "Prezzo"}),
             "storico_1y": ult_1y[["Close", "SMA 50", "SMA 200"]].rename(columns={"Close": "Prezzo"}),
         }
@@ -965,12 +966,14 @@ def recupera_var_benchmark(tickers):
 
 
 @st.cache_data(ttl=1800)
-def analizza_titolo(ticker):
-    return elabora_singolo_titolo(ticker, bm_var_map=recupera_var_benchmark([ticker]), usa_pausa=False)
+def analizza_titolo(ticker, usa_sol=False):
+    return elabora_singolo_titolo(ticker, bm_var_map=recupera_var_benchmark([ticker]), usa_pausa=False, usa_sol=usa_sol)
 
 
 def estrai_df_ticker(bulk_df, ticker):
-    if bulk_df is None or bulk_df.empty or not isinstance(bulk_df.columns, pd.MultiIndex):
+    if bulk_df is None or bulk_df.empty:
+        return None
+    if not isinstance(bulk_df.columns, pd.MultiIndex):
         return bulk_df
     if ticker in bulk_df.columns.get_level_values(0):
         return bulk_df[ticker].dropna(how="all")
@@ -993,7 +996,7 @@ def scarica_dati_bulk(tickers):
     return bulk_2y, bulk_1d
 
 
-def scansiona_con_progresso(tickers):
+def scansiona_con_progresso(tickers, usa_sol=False):
     tickers_unici = list(dict.fromkeys(tickers))
     totale = len(tickers_unici)
     if totale == 0:
@@ -1004,7 +1007,7 @@ def scansiona_con_progresso(tickers):
     risultati, completati = [], 0
     with ThreadPoolExecutor(max_workers=4) as executor:
         futures = {
-            executor.submit(elabora_singolo_titolo, tk, estrai_df_ticker(bulk_2y, tk), estrai_df_ticker(bulk_1d, tk), bm_var_map, True): tk
+            executor.submit(elabora_singolo_titolo, tk, estrai_df_ticker(bulk_2y, tk), estrai_df_ticker(bulk_1d, tk), bm_var_map, True, usa_sol): tk
             for tk in tickers_unici
         }
         for future in as_completed(futures):
@@ -1034,9 +1037,9 @@ def disegna_grafico(df, trailing_stop=None):
     )
     if trailing_stop and trailing_stop > 0:
         regola = alt.Chart(pd.DataFrame({"y": [trailing_stop]})).mark_rule(color="#e63946", strokeDash=[6, 4], strokeWidth=2).encode(y="y:Q")
-        st.altair_chart((base + regola).properties(height=230), use_container_width=True)
+        st.altair_chart((base + regola).properties(height=230), width="stretch")
     else:
-        st.altair_chart(base.properties(height=220), use_container_width=True)
+        st.altair_chart(base.properties(height=220), width="stretch")
 
 
 def genera_report_markdown(filtrati, nome_idx):
@@ -1078,14 +1081,14 @@ def mostra_tabella_e_export(filtrati, prezzi_carico=None, nome_idx=""):
     if not prezzi_carico:
         df_tab = df_tab.drop(columns=["Carico", "P&L (%)"])
     st.markdown("### 📋 Tabella Riepilogativa")
-    st.dataframe(df_tab, use_container_width=True, hide_index=True)
+    st.dataframe(df_tab, width="stretch", hide_index=True)
 
     nome_file = re.sub(r"[^a-zA-Z0-9_-]+", "_", nome_idx or "scansione").strip("_").lower()
     ce1, ce2 = st.columns(2)
     with ce1:
-        st.download_button("⬇️ Scarica CSV", df_tab.to_csv(index=False).encode("utf-8"), f"{nome_file}_scanner.csv", "text/csv", use_container_width=True)
+        st.download_button("⬇️ Scarica CSV", df_tab.to_csv(index=False).encode("utf-8"), f"{nome_file}_scanner.csv", "text/csv", width="stretch")
     with ce2:
-        st.download_button("📝 Scarica Report MD", genera_report_markdown(filtrati, nome_idx).encode("utf-8"), f"{nome_file}_report.md", "text/markdown", use_container_width=True)
+        st.download_button("📝 Scarica Report MD", genera_report_markdown(filtrati, nome_idx).encode("utf-8"), f"{nome_file}_report.md", "text/markdown", width="stretch")
 
 
 def mostra_scheda(d, espandi=False, prezzo_carico=None):
@@ -1142,7 +1145,7 @@ def disegna_confronto_base100(d1, d2):
     df_norm = df_comb.div(df_comb.iloc[0]).mul(100).reset_index()
     col_data = df_norm.columns[0]
     df_melt = df_norm.melt(id_vars=[col_data], var_name="Titolo", value_name="Base 100")
-    st.altair_chart(alt.Chart(df_melt).mark_line().encode(x=f"{col_data}:T", y=alt.Y("Base 100:Q", scale=alt.Scale(zero=False)), color="Titolo:N").properties(height=260), use_container_width=True)
+    st.altair_chart(alt.Chart(df_melt).mark_line().encode(x=f"{col_data}:T", y=alt.Y("Base 100:Q", scale=alt.Scale(zero=False)), color="Titolo:N").properties(height=260), width="stretch")
 
 
 tab_indice, tab_singolo, tab_confronto, tab_storico = st.tabs([
@@ -1175,17 +1178,20 @@ with tab_indice:
     )
     direzione = st.selectbox("Direzione ordinamento", ["Decrescente (Dal più alto)", "Crescente (Dal più basso)"])
 
-    if st.button("Avvia Scansione", type="primary", use_container_width=True):
+    if st.button("Avvia Scansione", type="primary", width="stretch"):
         if not lista_tickers:
             st.warning("Inserisci almeno un ticker valido.")
         else:
-            risultati_grezzi = scansiona_con_progresso(lista_tickers)
-            ts_ora = pd.Timestamp.now().strftime("%d/%m/%Y %H:%M:%S")
-            st.session_state["risultati_scansione"] = risultati_grezzi
-            st.session_state["indice_scansionato"] = indice_scelto
-            st.session_state["carico_scansione"] = prezzi_carico_attivi
-            st.session_state.pop("ranking_fondamentali", None)
-            salva_scansione_locale(indice_scelto, ts_ora, risultati_grezzi)
+            risultati_grezzi = scansiona_con_progresso(lista_tickers, usa_sol=usa_soldionline)
+            if not risultati_grezzi:
+                st.error("Nessun titolo scaricato da Yahoo Finance (possibile blocco/rate-limit temporaneo o ticker non validi).")
+            else:
+                ts_ora = pd.Timestamp.now().strftime("%d/%m/%Y %H:%M:%S")
+                st.session_state["risultati_scansione"] = risultati_grezzi
+                st.session_state["indice_scansionato"] = indice_scelto
+                st.session_state["carico_scansione"] = prezzi_carico_attivi
+                st.session_state.pop("ranking_fondamentali", None)
+                salva_scansione_locale(indice_scelto, ts_ora, risultati_grezzi)
 
     if "risultati_scansione" in st.session_state:
         dati_lista = [applica_parametri_dinamici(x, soglia_buy_cfg, soglia_sell_cfg, atr_mult_cfg, rr_ratio_cfg) for x in st.session_state["risultati_scansione"]]
@@ -1219,19 +1225,28 @@ with tab_indice:
                 c2.metric("Ricavi / Utile YoY", f"{top['Ricavi YoY (%)'] or 'N/D'}% / {top['Utile YoY (%)'] or 'N/D'}%")
                 c3.metric("ROE / ROIC", f"{top['ROE (%)'] or 'N/D'}% / {top['ROIC (%)'] or 'N/D'}%")
                 c4.metric("Dividendo", top["Dividendo"], f"Copertura {top['Copertura (%)']}%")
-                st.dataframe(pd.DataFrame(rank_f[:10]), use_container_width=True, hide_index=True)
+                st.dataframe(pd.DataFrame(rank_f[:10]), width="stretch", hide_index=True)
 
-        filtrati = [
-            d for d in dati_lista
-            if not (escludi_value_trap_cfg and d.get("value_trap"))
-            and not (solo_turnaround_cfg and not d.get("turnaround"))
-            and not (min_score_bilancio_cfg > 0 and d.get("score_bilancio") is not None and d["score_bilancio"] < min_score_bilancio_cfg)
-            and (
-                solo_rev_target_cfg == "Tutti"
-                or (solo_rev_target_cfg == "Solo Rivisti al Rialzo 📈" and "rialzo" in (d.get("rev_target_dir") or "").lower())
-                or (solo_rev_target_cfg == "Solo Rivisti al Ribasso 📉" and "ribasso" in (d.get("rev_target_dir") or "").lower())
-            )
-        ]
+        filtrati = []
+        scarti = {"value_trap": 0, "turnaround": 0, "score_bilancio": 0, "rev_target": 0}
+        for d in dati_lista:
+            if escludi_value_trap_cfg and d.get("value_trap"):
+                scarti["value_trap"] += 1
+                continue
+            if solo_turnaround_cfg and not d.get("turnaround"):
+                scarti["turnaround"] += 1
+                continue
+            if min_score_bilancio_cfg > 0 and d.get("score_bilancio") is not None and d["score_bilancio"] < min_score_bilancio_cfg:
+                scarti["score_bilancio"] += 1
+                continue
+            rev_dir = (d.get("rev_target_dir") or "").lower()
+            if solo_rev_target_cfg == "Solo Rivisti al Rialzo 📈" and "rialzo" not in rev_dir:
+                scarti["rev_target"] += 1
+                continue
+            if solo_rev_target_cfg == "Solo Rivisti al Ribasso 📉" and "ribasso" not in rev_dir:
+                scarti["rev_target"] += 1
+                continue
+            filtrati.append(d)
 
         rev = direzione == "Decrescente (Dal più alto)"
         chiavi = {
@@ -1249,20 +1264,30 @@ with tab_indice:
         if ordina_per in chiavi:
             filtrati.sort(key=chiavi[ordina_per], reverse=rev)
 
-        st.success(f"Trovati **{len(filtrati)}** titoli su {len(dati_lista)} analizzati ({nome_idx}).")
-        mostra_tabella_e_export(filtrati, prezzi_carico=carico_salvato, nome_idx=nome_idx)
-        st.divider()
-        for item in filtrati:
-            mostra_scheda(item, espandi=False, prezzo_carico=carico_salvato.get(item["ticker"]))
+        if not filtrati:
+            st.warning(
+                f"0 titoli passano i filtri attuali su {len(dati_lista)} analizzati. "
+                f"Scarti → Revisioni Target: {scarti['rev_target']}, Turnaround: {scarti['turnaround']}, "
+                f"Score Bilancio: {scarti['score_bilancio']}, Value Trap: {scarti['value_trap']}."
+            )
+            st.button("🔄 Azzera Filtri Sidebar", on_click=reset_filtri_sidebar)
+        else:
+            st.success(f"Trovati **{len(filtrati)}** titoli su {len(dati_lista)} analizzati ({nome_idx}).")
+            mostra_tabella_e_export(filtrati, prezzi_carico=carico_salvato, nome_idx=nome_idx)
+            st.divider()
+            for item in filtrati:
+                mostra_scheda(item, espandi=False, prezzo_carico=carico_salvato.get(item["ticker"]))
 
 with tab_singolo:
     ticker_input = st.text_input("Simbolo Yahoo Finance", value="ISP.MI").strip().upper()
     carico_singolo = st.number_input("Prezzo di carico (€)", min_value=0.0, value=0.0, step=0.01)
-    if st.button("Analizza Singolo Titolo", type="primary", use_container_width=True):
-        res = analizza_titolo(ticker_input)
+    if st.button("Analizza Singolo Titolo", type="primary", width="stretch"):
+        res = analizza_titolo(ticker_input, usa_sol=usa_soldionline)
         if res:
             st.session_state["risultato_singolo"] = res
             st.session_state["carico_singolo"] = carico_singolo if carico_singolo > 0 else None
+        else:
+            st.error("Impossibile recuperare dati per il ticker indicato.")
     if "risultato_singolo" in st.session_state:
         mostra_scheda(applica_parametri_dinamici(st.session_state["risultato_singolo"], soglia_buy_cfg, soglia_sell_cfg, atr_mult_cfg, rr_ratio_cfg), espandi=True, prezzo_carico=st.session_state.get("carico_singolo"))
 
@@ -1270,10 +1295,12 @@ with tab_confronto:
     c1, c2 = st.columns(2)
     tk_a = c1.text_input("Titolo A", value="ISP.MI").strip().upper()
     tk_b = c2.text_input("Titolo B", value="UCG.MI").strip().upper()
-    if st.button("Confronta Titoli", type="primary", use_container_width=True) and tk_a != tk_b:
-        d_a, d_b = analizza_titolo(tk_a), analizza_titolo(tk_b)
+    if st.button("Confronta Titoli", type="primary", width="stretch") and tk_a != tk_b:
+        d_a, d_b = analizza_titolo(tk_a, usa_sol=usa_soldionline), analizza_titolo(tk_b, usa_sol=usa_soldionline)
         if d_a and d_b:
             st.session_state["confronto_pair"] = (d_a, d_b)
+        else:
+            st.error("Impossibile recuperare dati per uno o entrambi i titoli.")
     if "confronto_pair" in st.session_state:
         d_a, d_b = st.session_state["confronto_pair"]
         disegna_confronto_base100(d_a, d_b)
@@ -1283,7 +1310,7 @@ with tab_confronto:
             "Metrica": ["Prezzo", "Forza", "Score Bilancio", "Rev. Target", "Turnaround", "ROE (%)", "ROIC (%)", "Dividendo", "Target 12M"],
             d_a["ticker"]: [f"{d_a['prezzo']:.2f}", d_a["forza_totale"], fa["score_fondamentale"], d_a.get("rev_target_dir"), fa["turnaround"], fa["roe"], fa["roic"], fa["div_stato"], d_a.get("target_analisti")],
             d_b["ticker"]: [f"{d_b['prezzo']:.2f}", d_b["forza_totale"], fb["score_fondamentale"], d_b.get("rev_target_dir"), fb["turnaround"], fb["roe"], fb["roic"], fb["div_stato"], d_b.get("target_analisti")],
-        }), use_container_width=True, hide_index=True)
+        }), width="stretch", hide_index=True)
 
 with tab_storico:
     sessioni_st = carica_storico_locale_raw()
@@ -1338,8 +1365,8 @@ with tab_storico:
                         "Δ Score Bilancio": (n["score_bilancio"] - b["score_bilancio"]) if (n.get("score_bilancio") is not None and b.get("score_bilancio") is not None) else None,
                         "Alert": ", ".join(alert) or "-"
                     })
-                st.dataframe(pd.DataFrame(righe_diff), use_container_width=True, hide_index=True)
+                st.dataframe(pd.DataFrame(righe_diff), width="stretch", hide_index=True)
 
-        if st.button("🗑️ Cancella Storico Locale", use_container_width=True):
+        if st.button("🗑️ Cancella Storico Locale", width="stretch"):
             cancella_storico_locale()
             st.rerun()
